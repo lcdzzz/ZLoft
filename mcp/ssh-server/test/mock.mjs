@@ -24,7 +24,7 @@ export async function startMockSshServer(options) {
   const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
     connectionCount += 1
     client.on('error', (err) => {
-      if (!closing || err.code !== 'ECONNRESET') throw err
+      if (!closing || !['ECONNRESET', 'ECONNABORTED', 'EPIPE'].includes(err.code)) throw err
     })
     client.on('authentication', (ctx) => {
       if (options.acceptPassword && ctx.method === 'password') {
@@ -95,6 +95,7 @@ export async function startMockSshServer(options) {
             const channel = acceptTcpip()
             channel.pipe(upstream).pipe(channel)
             upstream.on('error', () => channel.close())
+            channel.on('error', () => upstream.destroy())
             channel.on('close', () => upstream.destroy())
           })
           upstream.on('error', () => rejectTcpip())
