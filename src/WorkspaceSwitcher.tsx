@@ -1,12 +1,15 @@
+import { shortcut, fileManager } from './platform'
+import { preference } from './preferences'
 import { Check, ChevronsUpDown, ExternalLink, FolderPlus, Search, Star, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { nameOf } from './api'
+import { NO_AUTOCORRECT } from './ui'
 
-const PINNED_WORKSPACES_KEY = 'znote.pinnedWorkspaces'
+const PINNED_WORKSPACES_KEY = 'zloft.pinnedWorkspaces'
 
 export function loadPinnedWorkspaces(): string[] {
   try {
-    const raw = localStorage.getItem(PINNED_WORKSPACES_KEY)
+    const raw = preference(PINNED_WORKSPACES_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
@@ -34,7 +37,7 @@ export function workspaceInitial(path: string): string {
 }
 
 export function formatWorkspacePath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')
+  return path.replaceAll('\\', '/').replace(/^[A-Z]:\/Users\/[^/]+/i, '~').replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')
 }
 
 export function formatWorkspaceParent(path: string): string {
@@ -73,7 +76,7 @@ export function WorkspaceTrigger({
       aria-expanded={open}
       aria-haspopup="listbox"
       aria-label={`当前工作区：${title}，点击切换工作区`}
-      title={`切换工作区 (⌘O)\n${root}`}
+      title={`切换工作区  ${shortcut('⌘O')}\n${root}`}
       onClick={onToggle}
     >
       <WorkspaceBadge path={root} size="md" />
@@ -82,7 +85,7 @@ export function WorkspaceTrigger({
         <small>{parent}</small>
       </span>
       <span className="workspace-trigger-right">
-        <kbd>⌘O</kbd>
+        <kbd>{shortcut('⌘O')}</kbd>
         <ChevronsUpDown size={14} />
       </span>
     </button>
@@ -95,6 +98,7 @@ export function WorkspacePopover({
   recents,
   pinned,
   busy,
+  closing = false,
   onSelect,
   onOpenOther,
   onTogglePin,
@@ -107,6 +111,7 @@ export function WorkspacePopover({
   recents: string[]
   pinned: string[]
   busy: boolean
+  closing?: boolean
   onSelect: (path: string) => void
   onOpenOther: () => void
   onTogglePin: (path: string) => void
@@ -230,7 +235,7 @@ export function WorkspacePopover({
           {isCurrent ? (
             <span className="workspace-check" aria-label="当前工作区"><Check size={14} /></span>
           ) : (
-            shortcutNum !== null && <kbd className="workspace-shortcut">⌘{shortcutNum}</kbd>
+            shortcutNum !== null && <kbd className="workspace-shortcut">{shortcut('⌘')}{shortcutNum}</kbd>
           )}
           <button
             type="button"
@@ -242,7 +247,9 @@ export function WorkspacePopover({
               onTogglePin(path)
             }}
           >
-            <Star size={13} fill={isPinned ? 'currentColor' : 'none'} />
+            <span key={isPinned ? 'pinned' : 'unpinned'} className={isPinned ? 'motion-pop' : undefined}>
+              <Star size={13} fill={isPinned ? 'currentColor' : 'none'} />
+            </span>
           </button>
           {!isCurrent && (
             <button
@@ -268,13 +275,15 @@ export function WorkspacePopover({
   return (
     <div
       ref={panelRef}
-      className={`popover workspace-popover workspace-popover-${anchor}`}
+      className={`popover workspace-popover workspace-popover-${anchor}${closing ? ' is-closing' : ''}`}
       role="dialog"
       aria-label="切换工作区"
     >
       <div className="workspace-search">
         <Search size={14} />
         <input
+          {...NO_AUTOCORRECT}
+          autoComplete="off"
           ref={inputRef}
           type="text"
           value={filter}
@@ -314,8 +323,8 @@ export function WorkspacePopover({
         <button type="button" className="workspace-footer-btn is-primary" disabled={busy} onClick={onOpenOther}>
           <FolderPlus size={14} /> 打开其他文件夹…
         </button>
-        <button type="button" className="workspace-footer-btn" disabled={busy} title="在 Finder 中打开当前工作区" onClick={onReveal}>
-          <ExternalLink size={14} /> Finder
+        <button type="button" className="workspace-footer-btn" disabled={busy} title={'在 ' + fileManager + ' 中打开当前工作区'} onClick={onReveal}>
+          <ExternalLink size={14} /> {fileManager}
         </button>
       </div>
     </div>

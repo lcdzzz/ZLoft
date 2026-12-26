@@ -12,6 +12,7 @@ const { openDelimited, openLegacyWorkbook } = await vite.ssrLoadModule('/src/alt
 
 test('selectable spreadsheet formats can be opened, edited and reopened', async () => {
   const xlsx = await readWorkbook(await createWorkbook())
+  assert.equal(xlsx.creator, 'ZLoft')
   xlsx.worksheets[0].getCell('A1').value = '测试'
   assert.equal((await readWorkbook(await writeWorkbook(xlsx))).worksheets[0].getCell('A1').value, '测试')
   for (const delimiter of [',', '\t']) {

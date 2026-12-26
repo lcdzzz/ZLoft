@@ -2,7 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 
 export type NewEntryKind = 'folder' | 'note' | 'sheet'
 export const developerFormats = ['sql', 'json', 'yaml', 'yml', 'xml', 'properties', 'log',
-  'java', 'js', 'jsx', 'ts', 'tsx', 'py', 'sh', 'bash', 'zsh'] as const
+  'java', 'js', 'jsx', 'ts', 'tsx', 'py', 'sh', 'bash', 'zsh', 'mmd', 'mermaid'] as const
 export type NewFileFormat = 'md' | 'txt' | 'xlsx' | 'csv' | 'tsv' | typeof developerFormats[number]
 export type Kind = NewEntryKind | 'text' | 'pdf' | 'image' | 'office' | 'file'
 export interface Entry {
@@ -34,12 +34,12 @@ export function fromBase64(data: string) {
 }
 
 export function parentOf(path: string) {
-  const index = path.lastIndexOf('/')
+  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
   return index < 0 ? '' : path.slice(0, index)
 }
 
 export function nameOf(path: string) {
-  return path.slice(path.lastIndexOf('/') + 1)
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
 }
 
 export function displayName(path: string) {
@@ -104,6 +104,7 @@ export const api = {
   restoreTrash: (id: string) => invoke<string>('restore_trash', { id }),
   deleteTrash: (id: string) => invoke<void>('delete_trash', { id }),
   clearTrash: () => invoke<void>('clear_trash'),
+  copyPath: (path: string, directoryOnly = false) => invoke<string>('copy_entry_path', { path, directoryOnly }),
   openSystemEntry: (path: string, reveal: boolean) => invoke<void>('open_system_entry', { path, reveal }),
   quickLook: (path: string) => invoke<void>('quick_look_entry', { path }),
   history: (path: string) => invoke<HistoryItem[]>('list_history', { path }),

@@ -1,3 +1,4 @@
+import { isMac } from './platform'
 import { ExternalLink, Eye } from 'lucide-react'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { api, documentKind, nameOf, type SearchTarget } from './api'
@@ -56,7 +57,7 @@ export default function FilePreview({ path, bytes, onError, target, mediaView, t
 
   return <section className="editor-pane">
     {kind !== 'pdf' && <div className="editor-toolbar" aria-label="文件操作">
-      {kind === 'office' && <button onClick={quickLook}><Eye size={15} />快速查看</button>}
+      {isMac && kind === 'office' && <button onClick={quickLook}><Eye size={15} />快速查看</button>}
       <button onClick={openExternal}><ExternalLink size={14} />使用系统默认应用打开</button>
     </div>}
     {kind === 'image' && <ImagePreview path={path} bytes={bytes} mediaView={mediaView} />}
@@ -72,7 +73,7 @@ export default function FilePreview({ path, bytes, onError, target, mediaView, t
         />
       </Suspense>
     )}
-    {kind === 'office' && <Suspense fallback={<div className="center-state">正在加载正文…</div>}><OfficePreview path={path} target={target} textWrap={textWrap} /></Suspense>}
+    {kind === 'office' && <Suspense fallback={<div className="center-state">正在提取正文…</div>}><OfficePreview path={path} target={target} textWrap={textWrap} /></Suspense>}
     {kind === 'file' && <div className="center-state"><p>使用系统应用查看此文件。</p></div>}
   </section>
 }

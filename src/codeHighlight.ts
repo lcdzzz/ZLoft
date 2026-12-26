@@ -12,7 +12,7 @@ function grammar(language: string) {
   return Object.hasOwn(aliases, label) ? aliases[label] : label
 }
 
-export const codeLanguages = engine.listLanguages().sort()
+export const codeLanguages = [...engine.listLanguages(), 'mermaid'].sort()
 
 export const codeHighlight = {
   listLanguages: () => codeLanguages,

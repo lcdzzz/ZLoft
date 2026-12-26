@@ -1,18 +1,22 @@
+import { shortcut } from './platform'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { findNext, getSearchQuery, openSearchPanel, search, searchKeymap, searchPanelOpen, SearchQuery, setSearchQuery } from '@codemirror/search'
-import { Search } from 'lucide-react'
+import { Braces, Columns2, Eye, Maximize2, Search } from 'lucide-react'
 import { Compartment, EditorState } from '@codemirror/state'
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import { LanguageDescription, syntaxHighlighting } from '@codemirror/language'
 import { editorLanguages, textHighlight } from './textHighlight'
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { nameOf, type SearchTarget } from './api'
 import { useFindShortcut } from './documentFind'
+import { MermaidDiagram, MermaidLightbox, type MermaidDiagramState } from './MermaidDiagram'
+import { isMermaidFile } from './mermaidRender'
 import { preserveTextEndings } from './textEndings'
 import WordCount from './WordCount'
 import { countWordChunks, countWords, getSelectedChunks } from './textMetrics'
 import { WrapButton, type TextWrap } from './viewControls'
 import { textViewMemory } from './scrollMemory'
+import { useSlidingIndicator } from './motion'
 
 const wrapping = new Compartment()
 const readOnlyMode = new Compartment()
@@ -115,7 +119,7 @@ const searchMatchCounter = ViewPlugin.fromClass(class {
     this.ensureMatches(view.state, query)
     badge.classList.remove('is-error')
     if (this.ranges.length === 0) {
-      badge.textContent = '0 处匹配'
+      badge.textContent = '无匹配'
       badge.classList.add('is-empty')
       return
     }
@@ -124,7 +128,7 @@ const searchMatchCounter = ViewPlugin.fromClass(class {
     const totalLabel = this.truncated ? `${MAX_MATCH_COUNT}+` : String(this.ranges.length)
     const { from, to } = view.state.selection.main
     const current = this.findCurrentIndex(from, to)
-    badge.textContent = current >= 0 ? `${current + 1} / ${totalLabel} 处` : `共 ${totalLabel} 处`
+    badge.textContent = current >= 0 ? `${current + 1} / ${totalLabel}` : `共 ${totalLabel}`
   }
 })
 
@@ -140,6 +144,13 @@ type Props = {
 }
 
 export default function TextEditor(props: Props) {
+  const isMermaid = isMermaidFile(props.path)
+  const [mermaidMode, setMermaidMode] = useState<'split' | 'preview' | 'source'>(() => props.readOnly ? 'preview' : 'split')
+  const mermaidModeRef = useRef<HTMLDivElement>(null)
+  useSlidingIndicator(mermaidModeRef, `${isMermaid}:${mermaidMode}`)
+  const [diagramState, setDiagramState] = useState<MermaidDiagramState>({ status: 'empty' })
+  const [lightboxOpen, setLightboxOpen] = useState(false)
+  const handleDiagramState = useCallback((state: MermaidDiagramState) => setDiagramState(state), [])
   const [text, setText] = useState(props.text)
   const [selectedChunks, setSelectedChunks] = useState<string[]>()
   const textForCount = useDeferredValue(text)
@@ -281,6 +292,7 @@ export default function TextEditor(props: Props) {
   useLayoutEffect(() => { editor.current?.requestMeasure() }, [props.scale])
 
   function startFind(replace: boolean) {
+    if (isMermaid && mermaidMode === 'preview') setMermaidMode('split')
     const view = editor.current
     if (!view) return
     openSearchPanel(view)
@@ -298,6 +310,7 @@ export default function TextEditor(props: Props) {
   useEffect(() => {
     const view = editor.current
     if (!view || props.target?.location.kind !== 'text') return
+    if (isMermaid && mermaidMode === 'preview') setMermaidMode('split')
     openSearchPanel(view)
     view.dispatch({
       effects: setSearchQuery.of(new SearchQuery({ search: props.target.query, literal: true })),
@@ -309,13 +322,46 @@ export default function TextEditor(props: Props) {
   return <section className="editor-pane source-workspace text-workspace">
     <div className="editor-toolbar" aria-label="文本工具栏">
       <WrapButton {...props.textWrap} />
-      <button title="查找当前文件 ⌘F" aria-label="查找当前文件" onClick={() => startFind(false)}><Search size={16} />查找</button>
-      {props.readOnly && <>
+      <button title={shortcut('查找当前文件 ⌘F')} aria-label="查找当前文件" onClick={() => startFind(false)}><Search size={16} />查找</button>
+      {props.readOnly && <span className="toolbar-readonly-hint" title="只读模式 · 点击顶部「只读」标签可切换回可编辑">只读模式</span>}
+      {isMermaid && <>
         <div className="toolbar-space" />
-        <span className="toolbar-readonly-hint" title="只读模式 · 点击顶部「只读」标签可切换回可编辑">只读模式</span>
+        {diagramState.output && (
+          <button title="放大查看 Mermaid 图表" aria-label="放大查看 Mermaid 图表" onClick={() => setLightboxOpen(true)}>
+            <Maximize2 size={15} />放大
+          </button>
+        )}
+        <div className="markdown-mode has-sliding-pill" ref={mermaidModeRef} role="group" aria-label="Mermaid 视图模式">
+          <span className="sliding-pill" aria-hidden="true" />
+          <button title="分栏编辑与预览" aria-pressed={mermaidMode === 'split'} onClick={() => setMermaidMode('split')}><Columns2 size={15} />分栏</button>
+          <button title="仅预览图表" aria-pressed={mermaidMode === 'preview'} onClick={() => setMermaidMode('preview')}><Eye size={15} />预览</button>
+          <button title="仅编辑源码" aria-pressed={mermaidMode === 'source'} onClick={() => setMermaidMode('source')}><Braces size={15} />源码</button>
+        </div>
       </>}
     </div>
-    <div className="source-page"><div className="source-editor" ref={host} /></div>
+    {isMermaid ? (
+      <div className={`mermaid-file-workspace mode-${mermaidMode}`}>
+        <div className="source-page" hidden={mermaidMode === 'preview'}><div className="source-editor" ref={host} /></div>
+        {mermaidMode !== 'source' && (
+          <div className="mermaid-file-preview">
+            <MermaidDiagram
+              source={text}
+              emptyHint="输入 Mermaid 语法，右侧将实时渲染图表"
+              onStateChange={handleDiagramState}
+            />
+          </div>
+        )}
+      </div>
+    ) : (
+      <div className="source-page"><div className="source-editor" ref={host} /></div>
+    )}
     <WordCount count={wordCount} selected={selectedWordCount} />
+    {isMermaid && lightboxOpen && diagramState.output && (
+      <MermaidLightbox
+        output={diagramState.output}
+        source={text}
+        onClose={() => setLightboxOpen(false)}
+      />
+    )}
   </section>
 }

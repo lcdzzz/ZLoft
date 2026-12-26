@@ -1,10 +1,14 @@
+import { shortcut, isMac } from './platform'
+import { preference } from './preferences'
 import {
   ChevronDown, ChevronUp, ExternalLink, Eye, LayoutGrid, ListTree,
   Maximize2, Minus, Moon, Plus, RotateCw, Search, StretchHorizontal, X,
 } from 'lucide-react'
 import { TextLayer, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { explain, type SearchTarget } from './api'
+import { NO_AUTOCORRECT } from './ui'
+import { scrollBehavior, usePresence, useSlidingIndicator } from './motion'
 import { openPdf, pdfPageText } from './pdfDocument'
 import { useFindShortcut } from './documentFind'
 import { literalMatches } from './textSearch'
@@ -23,14 +27,14 @@ const clampScale = (value: number) => Math.max(minScale, Math.min(maxScale, valu
 
 function readSavedPage(path: string) {
   try {
-    const raw = window.localStorage.getItem(`znote.pdf.page:${path}`)
+    const raw = preference(`zloft.pdf.page:${path}`)
     const parsed = Number(raw)
     return Number.isFinite(parsed) && parsed >= 1 ? Math.trunc(parsed) : 1
   } catch { return 1 }
 }
 
 function saveLastPage(path: string, page: number) {
-  try { window.localStorage.setItem(`znote.pdf.page:${path}`, String(page)) } catch { /* Best-effort. */ }
+  try { window.localStorage.setItem(`zloft.pdf.page:${path}`, String(page)) } catch { /* Best-effort. */ }
 }
 
 async function resolveOutline(pdf: PDFDocumentProxy): Promise<OutlineEntry[]> {
@@ -240,7 +244,7 @@ const PdfPageView = memo(function PdfPageView({
         }
       }
     }
-    activeSpan?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    activeSpan?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })
   }, [rendered, markedQuery, activeMatchIndex])
 
   const width = Math.round(pageSize.width * scale)
@@ -276,6 +280,7 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
   const [fitMode, setFitMode] = useState<FitMode>('width')
   const [customScale, setCustomScale] = useState(1)
   const [rotation, setRotation] = useState(0)
+  const [rotateIconDeg, setRotateIconDeg] = useState(0)
   const [nightPaper, setNightPaper] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('thumbnails')
@@ -285,6 +290,9 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
 
   // Search state
   const [searchOpen, setSearchOpen] = useState(false)
+  const searchPresence = usePresence(searchOpen, 100)
+  const drawerTabsRef = useRef<HTMLDivElement>(null)
+  useSlidingIndicator(drawerTabsRef, `${drawerOpen}:${drawerTab}`)
   const [query, setQuery] = useState('')
   const [markedQuery, setMarkedQuery] = useState('')
   const [searching, setSearching] = useState(false)
@@ -381,7 +389,7 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
     if (!editingPageInput) setPageInput(String(clamped))
     const el = pageEls.current.get(clamped)
     if (el) {
-      el.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' })
+      el.scrollIntoView({ block: 'start', behavior: smooth ? scrollBehavior() : 'auto' })
     }
   }, [pdf, editingPageInput])
 
@@ -610,7 +618,7 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
 
         <i />
 
-        <button type="button" aria-label="缩小" title="缩小 ⌘−" disabled={!pdf || effectiveScale <= minScale} onClick={() => stepZoomBy(-1)}>
+        <button type="button" aria-label="缩小" title={shortcut('缩小 ⌘−')} disabled={!pdf || effectiveScale <= minScale} onClick={() => stepZoomBy(-1)}>
           <Minus size={15} />
         </button>
         <button
@@ -621,7 +629,7 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
         >
           {zoomPercent}%
         </button>
-        <button type="button" aria-label="放大" title="放大 ⌘+" disabled={!pdf || effectiveScale >= maxScale} onClick={() => stepZoomBy(1)}>
+        <button type="button" aria-label="放大" title={shortcut('放大 ⌘+')} disabled={!pdf || effectiveScale >= maxScale} onClick={() => stepZoomBy(1)}>
           <Plus size={15} />
         </button>
 
@@ -646,8 +654,16 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
 
         <i />
 
-        <button type="button" title="顺时针旋转 90°" aria-label="旋转页面" onClick={() => setRotation(r => (r + 90) % 360)}>
-          <RotateCw size={15} />
+        <button
+          type="button"
+          title="顺时针旋转 90°"
+          aria-label="旋转页面"
+          onClick={() => {
+            setRotation(r => (r + 90) % 360)
+            setRotateIconDeg(d => d + 90)
+          }}
+        >
+          <RotateCw size={15} className="chevron-icon" style={{ transform: `rotate(${rotateIconDeg}deg)` }} />
         </button>
         <button
           type="button"
@@ -664,7 +680,7 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
         <button
           type="button"
           aria-pressed={searchOpen}
-          title="查找 PDF 文字 ⌘F"
+          title={shortcut('查找 PDF 文字  ⌘F')}
           onClick={() => {
             if (searchOpen) closeSearch()
             else {
@@ -676,20 +692,29 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
           <Search size={15} />
           <span>查找</span>
         </button>
-        <button type="button" title="使用 macOS 快速查看" onClick={onQuickLook}><Eye size={15} />快速查看</button>
+        {isMac && <button type="button" title="使用 macOS 快速查看" onClick={onQuickLook}><Eye size={15} />快速查看</button>}
         <button type="button" title="使用系统默认应用打开" onClick={onOpenExternal}><ExternalLink size={14} />外部打开</button>
 
-        {pdf && <div className="pdf-progress-track" aria-hidden="true"><div className="pdf-progress-fill" style={{ width: `${progress}%` }} /></div>}
+        {pdf && (
+          <div className="pdf-progress-track" aria-hidden="true">
+            <div className="pdf-progress-fill" style={{ '--pdf-progress': progress / 100 } as CSSProperties} />
+          </div>
+        )}
       </div>
 
-      {searchOpen && (
-        <div className="document-find pdf-find-overlay" onKeyDown={event => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (event.key === 'Escape') { event.preventDefault(); closeSearch() }
-        }}>
+      {searchPresence.present && (
+        <div
+          className={`document-find pdf-find-overlay${searchPresence.closing ? ' is-closing' : ''}`}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return
+            if (event.key === 'Escape') { event.preventDefault(); closeSearch() }
+          }}
+        >
           <div className="find-bar">
             <Search size={15} />
             <input
+              {...NO_AUTOCORRECT}
+              autoComplete="off"
               ref={searchInputRef}
               aria-label="查找 PDF 文字"
               placeholder="查找 PDF 全文…"
@@ -704,13 +729,15 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
                 }
               }}
             />
-            <span role="status">
-              {searching ? '搜索中…' : matches.length ? `${matchCursor + 1} / ${matches.length} · 第 ${activeMatch?.page} 页` : query.trim() ? '无匹配' : '0 项'}
-            </span>
-            <button type="button" className="icon-button" aria-label="上一处" title="上一处 ⇧↵" disabled={!matches.length} onClick={() => stepMatch(-1)}>
+            {(searching || query.trim()) && (
+              <span role="status">
+                {searching ? '搜索中…' : matches.length ? `${matchCursor + 1} / ${matches.length} · 第 ${activeMatch?.page} 页` : '无匹配'}
+              </span>
+            )}
+            <button type="button" className="icon-button" aria-label="上一处" title={shortcut('上一处  ⇧↵')} disabled={!matches.length} onClick={() => stepMatch(-1)}>
               <ChevronUp size={15} />
             </button>
-            <button type="button" className="icon-button" aria-label="下一处" title="下一处 ↵" disabled={!matches.length} onClick={() => stepMatch(1)}>
+            <button type="button" className="icon-button" aria-label="下一处" title={shortcut('下一处  ↵')} disabled={!matches.length} onClick={() => stepMatch(1)}>
               <ChevronDown size={15} />
             </button>
             <button type="button" className="icon-button" aria-label="关闭查找" onClick={closeSearch}>
@@ -723,7 +750,8 @@ export default function PdfPreview({ path, bytes, target, mediaView, onQuickLook
       <div className="pdf-body">
         {drawerOpen && pdf && (
           <aside className="pdf-drawer" aria-label="PDF 导航面板">
-            <div className="pdf-drawer-tabs">
+            <div className="pdf-drawer-tabs has-sliding-pill" ref={drawerTabsRef}>
+              <span className="sliding-pill" aria-hidden="true" />
               <button type="button" className={drawerTab === 'thumbnails' ? 'active' : ''} onClick={() => setDrawerTab('thumbnails')}>
                 <LayoutGrid size={13} /> 缩略图
               </button>

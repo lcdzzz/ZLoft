@@ -1,8 +1,12 @@
 /node_modules/
+/mcp/ssh-server/node_modules/
 /dist/
 /.tooling/
-/ZNote.app/
+/ZLoft.app/
 /src-tauri/target/
 /src-tauri/gen/
 .DS_Store
 
+
+/mcp/ssh-server/dist/
+/src-tauri/resources/mcp-ssh-server/

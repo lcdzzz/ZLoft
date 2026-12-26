@@ -1,4 +1,5 @@
-const statePrefix = 'znote.workspace.v1:'
+import { preference } from './preferences'
+const statePrefix = 'zloft.workspace.v1:'
 const maxRecents = 12
 const maxTabs = 12
 
@@ -27,7 +28,7 @@ function storageKey(root: string) {
 
 export function loadWorkspaceState(root: string): WorkspaceState {
   try {
-    const raw = window.localStorage.getItem(storageKey(root))
+    const raw = preference(storageKey(root))
     if (!raw) return { ...emptyState, tabs: [], recents: [], pinned: [] }
     const parsed = JSON.parse(raw) as Partial<WorkspaceState>
     const tabs = Array.isArray(parsed.tabs)

@@ -1,3 +1,4 @@
+import { shortcut, isMac } from './platform'
 import { Search } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { type SearchTarget } from './api'
@@ -5,6 +6,7 @@ import { literalMatches } from './textSearch'
 import { useFindShortcut } from './documentFind'
 import { readOfficeText } from './officeText'
 import FindBar from './FindBar'
+import { usePresence } from './motion'
 import WordCount from './WordCount'
 import { countWords } from './textMetrics'
 import { WrapButton, type TextWrap } from './viewControls'
@@ -13,6 +15,7 @@ import { officeViewMemory } from './scrollMemory'
 export default function OfficePreview({ path, target, textWrap }: { path: string; target?: SearchTarget; textWrap: TextWrap }) {
   const [sections, setSections] = useState<string[]>()
   const [find, setFind] = useState(false)
+  const findPresence = usePresence(find, 100)
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const input = useRef<HTMLInputElement>(null)
@@ -68,16 +71,17 @@ export default function OfficePreview({ path, target, textWrap }: { path: string
   useFindShortcut(startFind, false)
 
   if (!sections) return <div className="center-state"><p>正在提取正文…</p></div>
-  if (!sections.some(text => text.trim())) return <div className="center-state"><p>此文件可通过 macOS 快速查看预览。</p></div>
+  if (!sections.some(text => text.trim())) return <div className="center-state"><p>{isMac ? '此文件可通过 macOS 快速查看预览。' : '请使用系统默认应用打开此文件。'}</p></div>
 
   let number = 0
   return <>
     <div className="editor-toolbar" aria-label="Office 正文工具栏">
       <WrapButton {...textWrap} />
-      <button aria-label="查找当前文件" title="查找当前文件 ⌘F" onClick={startFind}><Search size={16} /></button>
+      <button aria-label="查找当前文件" title={shortcut('查找当前文件 ⌘F')} onClick={startFind}><Search size={16} /></button>
       <span className="office-preview-label">正文预览</span>
     </div>
-    {find && <FindBar input={input} query={query} index={matchIndex} count={matches.length}
+    {findPresence.present && <FindBar input={input} query={query} index={matchIndex} count={matches.length}
+      closing={findPresence.closing}
       onChange={value => { setQuery(value); setIndex(0) }}
       onNext={step => { if (matches.length) setIndex((matchIndex + step + matches.length) % matches.length) }}
       onClose={() => setFind(false)} />}

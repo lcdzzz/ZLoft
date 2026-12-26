@@ -1,3 +1,4 @@
+import { shortcut } from './platform'
 import {
   ArrowDownAZ, Columns2, Minus, Plus,
   Redo2, Rows2, Search, Undo2,
@@ -6,6 +7,8 @@ import {
   useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type PointerEvent,
 } from 'react'
 import { displayName, explain, type SearchTarget } from './api'
+import { NO_AUTOCORRECT } from './ui'
+import { usePresence } from './motion'
 import FindBar from './FindBar'
 import { sheetViewMemory } from './scrollMemory'
 import { useFindShortcut } from './documentFind'
@@ -66,7 +69,9 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
   const [gridRevision, redraw] = useState(0)
   const findInput = useRef<HTMLInputElement>(null)
   const [find, setFind] = useState(false)
+  const findPresence = usePresence(find, 100)
   const [replacing, setReplacing] = useState(false)
+  const [resizingCol, setResizingCol] = useState<number | null>(null)
   const [query, setQuery] = useState('')
   const [replacement, setReplacement] = useState('')
   const [matchIndex, setMatchIndex] = useState(0)
@@ -538,24 +543,38 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
     const handle = event.currentTarget
     const id = sheet.id
     handle.setPointerCapture(event.pointerId)
+    setResizingCol(col)
+    document.body.classList.add('is-resizing-col')
     const setWidth = (width: number) => {
       const worksheet = currentBook.current?.getWorksheet(id)
       if (worksheet) worksheet.getColumn(col).width = width
     }
     let width = previous
+    let frame = 0
     const resize = (moveEvent: globalThis.PointerEvent) => {
       width = Math.max(5, Math.min(48, previous + (moveEvent.clientX - firstX) / (8 * scale)))
-      setWidth(width)
-      redraw(value => value + 1)
+      if (frame) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        setWidth(width)
+        redraw(value => value + 1)
+      })
     }
     const end = (endEvent: globalThis.PointerEvent) => {
+      if (frame) { cancelAnimationFrame(frame); frame = 0 }
       handle.removeEventListener('pointermove', resize)
       handle.removeEventListener('pointerup', end)
       handle.removeEventListener('pointercancel', end)
+      setResizingCol(null)
+      document.body.classList.remove('is-resizing-col')
       if (endEvent.type === 'pointercancel') {
         setWidth(previous)
         redraw(value => value + 1)
-      } else if (width !== previous) addHistory({ undo: () => setWidth(previous), redo: () => setWidth(width) })
+      } else {
+        setWidth(width)
+        redraw(value => value + 1)
+        if (width !== previous) addHistory({ undo: () => setWidth(previous), redo: () => setWidth(width) })
+      }
     }
     handle.addEventListener('pointermove', resize)
     handle.addEventListener('pointerup', end)
@@ -576,8 +595,8 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
   return (
     <section className="editor-pane sheet-pane">
       <div className="editor-toolbar" role="toolbar" aria-label="表格工具栏">
-        <button title="撤销 ⌘Z" aria-label="撤销" disabled={busy || !!readOnly || !history.current.past.length} onClick={() => undo(false)}><Undo2 size={17} /></button>
-        <button title="重做 ⌘⇧Z" aria-label="重做" disabled={busy || !!readOnly || !history.current.future.length} onClick={() => undo(true)}><Redo2 size={17} /></button>
+        <button title={shortcut('撤销 ⌘Z')} aria-label="撤销" disabled={busy || !!readOnly || !history.current.past.length} onClick={() => undo(false)}><Undo2 size={17} /></button>
+        <button title={shortcut('重做 ⌘⇧Z')} aria-label="重做" disabled={busy || !!readOnly || !history.current.future.length} onClick={() => undo(true)}><Redo2 size={17} /></button>
         {!legacy && <><i />
         <button title="在当前行之前插入" disabled={busy || !!readOnly} onClick={() => changeAxis('row', 1)}><Rows2 size={16} /> <span>插入行</span></button>
         <button title="删除当前行" aria-label="删除当前行" disabled={busy || !!readOnly} onClick={() => changeAxis('row', -1)}><Minus size={15} /></button>
@@ -588,9 +607,10 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
         <button title="按当前列升序排序，保留首行" disabled={busy || !!readOnly} onClick={sort}><ArrowDownAZ size={18} /> <span>升序</span></button></>}
         <div className="toolbar-space" />
         {readOnly && <span className="toolbar-readonly-hint" title="只读模式 · 点击顶部「只读」标签可切换回可编辑">只读模式</span>}
-        <button aria-label="查找当前工作簿" title="查找当前工作簿 ⌘F" onClick={() => startFind()}><Search size={16} /></button>
+        <button aria-label="查找当前工作簿" title={shortcut('查找当前工作簿 ⌘F')} onClick={() => startFind()}><Search size={16} /></button>
       </div>
-      {find && <FindBar input={findInput} query={query} index={matchPosition} count={matches.length}
+      {findPresence.present && <FindBar input={findInput} query={query} index={matchPosition} count={matches.length}
+        closing={findPresence.closing}
         onChange={changeQuery} onNext={nextSearchCell} onClose={() => { setFind(false); grid.current?.focus() }}
         replacement={replacing && !readOnly ? {
           value: replacement, canReplace: !busy && !!activeMatch?.replaceable,
@@ -601,7 +621,7 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
       <div className="formula-bar">
         <label className="cell-address" htmlFor="cell-formula">{selection}</label>
         <span aria-hidden="true" className="formula-symbol">ƒx</span>
-        <input id="cell-formula" aria-label={delimited ? '单元格内容' : '单元格内容或公式'} placeholder={delimited ? '输入内容' : '输入内容，或输入 = 开始计算'} value={bar} readOnly={busy || !!readOnly} onChange={event => setBar(event.target.value)}
+        <input {...NO_AUTOCORRECT} autoComplete="off" id="cell-formula" aria-label={delimited ? '单元格内容' : '单元格内容或公式'} placeholder={delimited ? '输入内容' : '输入内容，或输入 = 开始计算'} value={bar} readOnly={busy || !!readOnly} onChange={event => setBar(event.target.value)}
           onBlur={event => {
             if (cancelBarBlur.current) cancelBarBlur.current = false
             else if (event.currentTarget.value !== editCell(sheet.findRow(active.row)?.findCell(active.col))) {
@@ -636,7 +656,7 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
           <thead><tr><th className="grid-corner" />
             {startCol > 0 && <th className="grid-spacer-column" aria-hidden="true" />}
             {colNumbers.map(col => <th scope="col" key={col} className={active.col === col ? 'highlight-axis' : ''}>
-              {columnName(col)}{!legacy && !delimited && <span className="column-handle" title="拖动调整列宽" onPointerDown={event => startResize(event, col)} />}
+              {columnName(col)}{!legacy && !delimited && <span className={`column-handle${resizingCol === col ? ' is-resizing' : ''}`} title="拖动调整列宽" onPointerDown={event => startResize(event, col)} />}
             </th>)}
             {endCol < columnCount && <th className="grid-spacer-column" aria-hidden="true" />}
           </tr></thead>
@@ -667,6 +687,8 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
                   onDoubleClick={() => { if (current) begin(editCell(cell)) }}
                 >
                   {current && editing ? <input
+                    {...NO_AUTOCORRECT}
+                    autoComplete="off"
                     ref={input}
                     aria-label="编辑单元格"
                     value={draft}

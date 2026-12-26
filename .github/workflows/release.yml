@@ -11,17 +11,23 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.arch }})
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
       matrix:
         include:
           - target: aarch64-apple-darwin
+            os: macos-latest
             arch: macos-arm64
             run_rust_tests: true
           - target: x86_64-apple-darwin
+            os: macos-latest
             arch: macos-x64
             run_rust_tests: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            arch: windows-x64
+            run_rust_tests: true
 
     steps:
       - name: Checkout repository
@@ -65,19 +71,48 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run frontend tests and typecheck
-        run: |
-          npm test
-          npm run build
+      - name: Install SSH MCP dependencies
+        run: npm --prefix mcp/ssh-server ci
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Typecheck and build frontend
+        run: npm run build
 
       - name: Run Rust tests
         if: matrix.run_rust_tests
         run: npm run desktop:test
 
+      - name: Build Windows NSIS installer
+        if: runner.os == 'Windows'
+        run: npm run desktop:build:win
+
+      - name: Verify Windows installation and packaged MCP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $release = "src-tauri/target/${{ matrix.target }}/release"
+          $installers = @(Get-ChildItem "$release/bundle/nsis" -Filter '*.exe')
+          if ($installers.Count -ne 1) { throw "Expected one NSIS installer" }
+          $dest = Join-Path $env:GITHUB_WORKSPACE '.tooling/windows-install'
+          $process = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS installation failed" }
+          node scripts/verify-bundle.mjs "$dest"
+          if ($LASTEXITCODE -ne 0) { throw "Windows MCP probe failed" }
+          New-Item -ItemType Directory -Force release-artifacts | Out-Null
+          Copy-Item $installers[0].FullName "release-artifacts/ZLoft-$env:GITHUB_REF_NAME-${{ matrix.arch }}-setup.exe"
+
       - name: Build macOS application bundle
-        run: npm run desktop:build -- --target ${{ matrix.target }} --bundles app
+        if: runner.os == 'macOS'
+        run: npm run desktop:build -- --target ${{ matrix.target }}
+
+      - name: Verify bundled MCP
+        run: node scripts/verify-bundle.mjs src-tauri/target/${{ matrix.target }}/release/bundle/macos/ZLoft.app
+        if: runner.os == 'macOS' && matrix.run_rust_tests
 
       - name: Package release archives
+        if: runner.os == 'macOS'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
@@ -85,10 +120,10 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
-          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ZNote.app"
+          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ZLoft.app"
           OUT_DIR="release-artifacts"
-          ZIP_PATH="${OUT_DIR}/ZNote-${VERSION}-${ARCH}.zip"
-          DMG_PATH="${OUT_DIR}/ZNote-${VERSION}-${ARCH}.dmg"
+          ZIP_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.zip"
+          DMG_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.dmg"
           DMG_STAGE="$(mktemp -d)"
 
           if [[ ! -d "${APP_PATH}" ]]; then
@@ -102,10 +137,10 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
 
           # Build a clean compressed .dmg with Applications symlink (no Finder AppleScript dependency)
-          cp -R "${APP_PATH}" "${DMG_STAGE}/ZNote.app"
+          cp -R "${APP_PATH}" "${DMG_STAGE}/ZLoft.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
           hdiutil create \
-            -volname "ZNote ${VERSION}" \
+            -volname "ZLoft ${VERSION}" \
             -srcfolder "${DMG_STAGE}" \
             -ov \
             -format UDZO \
@@ -117,7 +152,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: znote-${{ matrix.arch }}
+          name: zloft-${{ matrix.arch }}
           path: release-artifacts/*
           if-no-files-found: error
 
@@ -132,7 +167,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: znote-*
+          pattern: zloft-*
           merge-multiple: true
           path: dist-release
 
@@ -141,7 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist-release
-          sha256sum ZNote-* > SHA256SUMS.txt
+          sha256sum ZLoft-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -151,5 +186,5 @@ jobs:
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" dist-release/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "ZNote ${GITHUB_REF_NAME}" \
+            --title "ZLoft ${GITHUB_REF_NAME}" \
             --generate-notes

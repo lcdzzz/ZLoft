@@ -28,7 +28,7 @@ export const syntaxStyles = [
   { tag: [tags.comment, tags.lineComment, tags.blockComment], color: 'var(--syntax-comment)', fontStyle: 'italic' },
   { tag: [tags.typeName, tags.className, tags.tagName, tags.namespace], color: 'var(--syntax-type)' },
   { tag: [tags.propertyName, tags.attributeName, tags.function(tags.variableName), tags.function(tags.propertyName)], color: 'var(--syntax-name)' },
-  { tag: tags.invalid, color: 'var(--danger-text, #b33642)' },
+  { tag: tags.invalid, color: 'var(--danger-ink, #ff99a8)' },
 ]
 
 export const textHighlight = HighlightStyle.define(syntaxStyles)

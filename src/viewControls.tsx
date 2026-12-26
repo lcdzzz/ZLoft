@@ -1,3 +1,5 @@
+import { shortcut } from './platform'
+import { preference } from './preferences'
 import { Minus, Plus, WrapText } from 'lucide-react'
 
 export type TextWrap = { wrap: boolean; toggleWrap: () => void }
@@ -11,13 +13,13 @@ export const mediaZoomLimits = {
 }
 
 export function readTextWrap() {
-  try { return localStorage.getItem('znote.text-wrap') !== 'off' }
+  try { return preference('zloft.text-wrap') !== 'off' }
   catch { return true }
 }
 
 export function readTextZoom() {
   try {
-    const value = Number(localStorage.getItem('znote.text-zoom'))
+    const value = Number(preference('zloft.text-zoom'))
     if (value >= textZoomLimits.min && value <= textZoomLimits.max) return value
   } catch { /* Use the default when preferences are unavailable. */ }
   return 100
@@ -25,8 +27,8 @@ export function readTextZoom() {
 
 export function saveViewPreferences(wrap: boolean, zoom: number) {
   try {
-    localStorage.setItem('znote.text-wrap', wrap ? 'on' : 'off')
-    localStorage.setItem('znote.text-zoom', String(zoom))
+    localStorage.setItem('zloft.text-wrap', wrap ? 'on' : 'off')
+    localStorage.setItem('zloft.text-zoom', String(zoom))
   } catch { /* Keep the current session's view settings. */ }
 }
 
@@ -50,8 +52,8 @@ export function MediaZoomButtons({ scale, zoomBy, kind }: MediaZoom & { kind: ke
   const percent = Math.round(scale * 100)
   const limits = mediaZoomLimits[kind]
   return <>
-    <button aria-label="缩小" title="缩小 ⌘−" disabled={percent <= limits.min} onClick={() => zoomBy(-1)}><Minus size={16} /></button>
-    <button title="恢复默认缩放 ⌘0" onClick={() => zoomBy(0)}>{percent}%</button>
-    <button aria-label="放大" title="放大 ⌘+" disabled={percent >= limits.max} onClick={() => zoomBy(1)}><Plus size={16} /></button>
+    <button aria-label="缩小" title={shortcut('缩小 ⌘−')} disabled={percent <= limits.min} onClick={() => zoomBy(-1)}><Minus size={16} /></button>
+    <button title={shortcut('恢复默认缩放 ⌘0')} onClick={() => zoomBy(0)}>{percent}%</button>
+    <button aria-label="放大" title={shortcut('放大 ⌘+')} disabled={percent >= limits.max} onClick={() => zoomBy(1)}><Plus size={16} /></button>
   </>
 }

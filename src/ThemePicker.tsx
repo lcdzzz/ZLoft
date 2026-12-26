@@ -1,9 +1,10 @@
-import { Check } from 'lucide-react'
+import { Check, Moon, Sun } from 'lucide-react'
 import { Dialog } from './ui'
 import { SeasonIcon } from './SeasonDecor'
 import {
   seasons,
   seasonMeta,
+  themeMeta,
   themes,
   type ActiveSeason,
   type Season,
@@ -30,19 +31,41 @@ export default function ThemePicker({
   return <Dialog title="外观与季节氛围" onClose={onClose}>
     <div className="theme-section-label">主题风格</div>
     <fieldset className="theme-options" aria-label="选择主题">
-      {(Object.keys(themes) as Theme[]).map(theme => (
-        <label className="theme-choice" key={theme}>
-          <input type="radio" name="theme" value={theme} checked={value === theme}
-            onChange={() => onChange(theme)} autoFocus={value === theme} />
-          <span className="theme-card">
-            <span className="theme-preview" data-swatch={theme} aria-hidden="true">
-              <span className="theme-preview-rail"><i /><i /></span>
-              <span className="theme-preview-page"><i /><i /></span>
+      {(Object.keys(themes) as Theme[]).map(theme => {
+        const meta = themeMeta[theme]
+        const Icon = theme === 'obsidian' ? Moon : Sun
+        return (
+          <label className="theme-choice" key={theme}>
+            <input type="radio" name="theme" value={theme} checked={value === theme}
+              onChange={() => onChange(theme)} autoFocus={value === theme} />
+            <span className="theme-card">
+              <span className="theme-preview" data-swatch={theme} aria-hidden="true">
+                <span className="theme-preview-rail">
+                  <span className="theme-preview-dot" />
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span className="theme-preview-page">
+                  <span className="theme-preview-bar" />
+                  <span className="theme-preview-body">
+                    <i />
+                    <i />
+                    <span className="theme-preview-block" />
+                  </span>
+                </span>
+              </span>
+              <span className="theme-meta">
+                <span className="theme-name">
+                  <span className="theme-name-label"><Icon size={13} aria-hidden="true" />{meta.label}</span>
+                  <Check className="theme-check" size={15} aria-hidden="true" />
+                </span>
+                <span className="theme-desc">{meta.subtitle}</span>
+              </span>
             </span>
-            <span className="theme-name">{themes[theme]}<Check className="theme-check" size={15} aria-hidden="true" /></span>
-          </span>
-        </label>
-      ))}
+          </label>
+        )
+      })}
     </fieldset>
 
     <div className="theme-section-divider" />

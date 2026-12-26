@@ -10,7 +10,7 @@ function formulaError(result: string): CellErrorValue {
 
 export async function createWorkbook() {
   const workbook = new ExcelJS.Workbook()
-  workbook.creator = 'ZNote'
+  workbook.creator = 'ZLoft'
   workbook.addWorksheet('工作表 1')
   return writeWorkbook(workbook)
 }

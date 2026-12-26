@@ -1,0 +1,21 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ZLoft",
+        "width": 1200,
+        "height": 800,
+        "dragDropEnabled": false,
+        "minWidth": 760,
+        "minHeight": 540,
+        "backgroundColor": "#f6f7fa"
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "nsis"
+    ]
+  }
+}

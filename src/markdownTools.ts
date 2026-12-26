@@ -2,6 +2,7 @@ import { MarkdownManager } from '@tiptap/markdown'
 import Underline from '@tiptap/extension-underline'
 import { Marked, type marked, type Token, type Tokens } from 'marked'
 import { countWords } from './textMetrics'
+import { TyporaHighlight } from './typoraExtensions'
 
 export function createMarkdownParser() {
   // Tiptap types this as the callable singleton but uses only the parser methods.
@@ -9,10 +10,25 @@ export function createMarkdownParser() {
 }
 
 const markdownSyntax = new MarkdownManager({
-  marked: createMarkdownParser(), extensions: [Underline],
+  marked: createMarkdownParser(), extensions: [Underline, TyporaHighlight],
 }).instance
 
-const frontMatter = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/
+const frontMatter = /^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/
+const protectedFrontMatter = /^(\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n[ \t]*\r?\n|\r?\n|$))/
+
+export function splitProtectedFrontmatter(markdown: string): { prefix: string; body: string } | null {
+  const match = protectedFrontMatter.exec(markdown)
+  if (!match) return null
+  const prefix = match[1]
+  return { prefix, body: markdown.slice(prefix.length) }
+}
+
+export function joinProtectedFrontmatter(prefix: string, body: string): string {
+  if (!body) return prefix
+  if (prefix.endsWith('\n') || prefix.endsWith('\r')) return `${prefix}${body}`
+  const newline = prefix.includes('\r\n') ? '\r\n' : '\n'
+  return `${prefix}${newline}${newline}${body}`
+}
 
 export function markdownPreview(markdown: string) {
   return markdown.replace(frontMatter, '')
@@ -27,8 +43,10 @@ export function requiresSource(markdown: string) {
   let hasHtml = false
   const inspect = (token: Token) => {
     if (token.type === 'html' && !/^<br\s*\/?>$/i.test(token.raw.trim())) hasHtml = true
-    // Marked does not traverse children of Tiptap's custom underline token.
-    if (token.type === 'underline' && Array.isArray(token.tokens)) markdownSyntax.walkTokens(token.tokens, inspect)
+    // Marked does not traverse children of Tiptap's custom inline tokens.
+    if ((token.type === 'underline' || token.type === 'highlight') && Array.isArray(token.tokens)) {
+      markdownSyntax.walkTokens(token.tokens, inspect)
+    }
   }
   markdownSyntax.walkTokens(tokens, inspect)
   return hasHtml

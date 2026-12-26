@@ -1,7 +1,8 @@
+import { shortcut } from './platform'
 import { useMemo, useState, type ReactNode } from 'react'
 import { Search, Star, Terminal } from 'lucide-react'
 import { displayName, type Entry } from './api'
-import { Dialog, KindIcon } from './ui'
+import { Dialog, KindIcon, NO_AUTOCORRECT } from './ui'
 import { nextListIndex } from './listNavigation'
 import { formatRelativeTime, type RecentFile } from './workspaceState'
 
@@ -113,10 +114,12 @@ export default function CommandPalette({ initialQuery = '', documents, recents, 
   let lastSection = ''
 
   return (
-    <Dialog title={commandMode ? '命令面板' : '快速打开'} onClose={onClose} onSubmit={event => { event.preventDefault(); submitActive() }}>
+    <Dialog title={commandMode ? '命令面板' : '快速打开'} variant="palette" onClose={onClose} onSubmit={event => { event.preventDefault(); submitActive() }}>
       <div className="palette-search">
         {commandMode ? <Terminal size={16} /> : <Search size={16} />}
         <input
+          {...NO_AUTOCORRECT}
+          autoComplete="off"
           aria-label={commandMode ? '搜索命令' : '按文件名搜索，输入 > 切换命令面板'}
           autoFocus
           placeholder="输入文件名快速跳转，或输入 > 执行命令…"
@@ -198,7 +201,7 @@ export default function CommandPalette({ initialQuery = '', documents, recents, 
 
       <div className="quick-keys">
         <kbd>↑ ↓</kbd> 选择
-        <kbd>↵</kbd> {commandMode ? '执行' : '打开'}
+        <kbd>{shortcut('↵')}</kbd> {commandMode ? '执行' : '打开'}
         <kbd>&gt;</kbd> 命令
         <kbd>Esc</kbd> 关闭
       </div>

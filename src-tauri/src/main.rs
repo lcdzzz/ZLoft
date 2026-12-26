@@ -1,14 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hub;
+mod knowledge_bases;
 mod library;
+mod platform;
+mod server_hub;
 mod text_file;
+mod vault;
 
+use knowledge_bases::{KnowledgeBaseInfo, KnowledgeBaseInput};
 use library::{Attachment, Document, Entry, HistoryItem, Result, SearchHit, TrashItem};
-use std::{fs, path::PathBuf, sync::Mutex};
-use tauri::{
-    menu::{Menu, MenuItem, MenuItemKind},
-    Manager, State,
+use server_hub::{
+    ConnectionTestResult, GitIgnoreStatus, PasswordEntry, PasswordEntryInput, ServerListResult,
+    ServerSummary, ServerUpsertInput,
 };
+use std::{fs, path::PathBuf, sync::Mutex};
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 struct LibraryState {
@@ -20,7 +27,7 @@ impl LibraryState {
     fn new(preference: PathBuf) -> Self {
         let root = fs::read_to_string(&preference)
             .ok()
-            .and_then(|stored| fs::canonicalize(stored).ok())
+            .and_then(|stored| crate::platform::canonicalize(stored).ok())
             .filter(|path| path.is_dir());
         Self {
             preference,
@@ -36,7 +43,7 @@ impl LibraryState {
     }
 
     fn select(&self, folder: PathBuf) -> Result<String> {
-        let folder = fs::canonicalize(folder).map_err(|error| error.to_string())?;
+        let folder = crate::platform::canonicalize(folder).map_err(|error| error.to_string())?;
         if !folder.is_dir() {
             return Err("请选择一个本地文件夹。".into());
         }
@@ -66,9 +73,20 @@ impl LibraryState {
         Ok(path)
     }
 
+    fn knowledge_bases_file(&self) -> PathBuf {
+        self.preference.with_file_name("knowledge-bases.json")
+    }
+
     fn switch(&self, path: String) -> Result<String> {
-        if !self.recent().contains(&path) {
-            return Err("请通过文件夹选择器添加此笔记库。".into());
+        let current = self.root.lock().map_err(|error| error.to_string())?.clone();
+        let allowed = self.recent().contains(&path)
+            || knowledge_bases::is_registered_path(
+                &self.knowledge_bases_file(),
+                current.as_deref(),
+                &path,
+            )?;
+        if !allowed {
+            return Err("请通过文件夹选择器或知识库配置添加此目录。".into());
         }
         self.select(PathBuf::from(path))
     }
@@ -106,6 +124,15 @@ impl LibraryState {
             .ok_or("请重新选择笔记库文件夹。")?;
         action(root)
     }
+
+    fn resolve_document_target(&self, path: &str) -> Result<(PathBuf, String, bool)> {
+        if let Some(file_name) = path.strip_prefix(server_hub::MANIFEST_PATH_PREFIX) {
+            let hub = server_hub::global_hub_dir()?;
+            return Ok((hub, format!("servers/{file_name}"), true));
+        }
+        let root = self.with_root(|root| Ok(root.to_path_buf()))?;
+        Ok((root, path.to_owned(), false))
+    }
 }
 
 #[tauri::command]
@@ -125,7 +152,7 @@ async fn select_library(
     let folder = app
         .dialog()
         .file()
-        .set_title("选择 ZNote 笔记库")
+        .set_title("选择 ZLoft 笔记库")
         .blocking_pick_folder();
     let Some(folder) = folder else {
         return Ok(None);
@@ -151,17 +178,7 @@ fn remove_recent_library(state: State<LibraryState>, path: String) -> Result<Vec
 
 #[tauri::command]
 fn reveal_library(state: State<LibraryState>) -> Result<()> {
-    state.with_root(|root| {
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg(root)
-            .status()
-            .map_err(|error| error.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("无法打开工作区目录。".into())
-        }
-    })
+    state.with_root(|root| platform::open(root, false, "无法打开工作区目录。"))
 }
 
 #[tauri::command]
@@ -194,7 +211,8 @@ fn create_untitled(
 
 #[tauri::command]
 fn read_document(state: State<LibraryState>, path: String) -> Result<Document> {
-    state.with_root(|root| library::read(root, &path))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::read(&root, &rel)
 }
 
 #[tauri::command]
@@ -204,7 +222,8 @@ fn save_document(
     data: String,
     expected: String,
 ) -> Result<String> {
-    state.with_root(|root| library::save(root, &path, &data, &expected))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::save(&root, &rel, &data, &expected)
 }
 
 #[tauri::command]
@@ -220,7 +239,8 @@ async fn read_office_search(
     state: State<'_, LibraryState>,
     path: String,
 ) -> Result<Option<String>> {
-    let target = state.with_root(|root| library::system_path(root, &path))?;
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    let target = library::system_path(&root, &rel)?;
     tauri::async_runtime::spawn_blocking(move || library::office_search_data(&target))
         .await
         .map_err(|error| error.to_string())?
@@ -228,7 +248,16 @@ async fn read_office_search(
 
 #[tauri::command]
 fn rename_entry(state: State<LibraryState>, path: String, name: String) -> Result<String> {
-    state.with_root(|root| library::rename(root, &path, &name))
+    let (root, rel, is_server) = state.resolve_document_target(&path)?;
+    let renamed = library::rename(&root, &rel, &name)?;
+    if is_server {
+        Ok(renamed
+            .strip_prefix("servers/")
+            .map(|f| format!("{}{f}", server_hub::MANIFEST_PATH_PREFIX))
+            .unwrap_or(renamed))
+    } else {
+        Ok(renamed)
+    }
 }
 
 #[tauri::command]
@@ -238,7 +267,8 @@ fn move_entry(state: State<LibraryState>, path: String, parent: String) -> Resul
 
 #[tauri::command]
 fn trash_entry(state: State<LibraryState>, path: String) -> Result<()> {
-    state.with_root(|root| library::trash(root, &path))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::trash(&root, &rel)
 }
 
 #[tauri::command]
@@ -261,45 +291,54 @@ fn clear_trash(state: State<LibraryState>) -> Result<()> {
     state.with_root(library::clear_trash)
 }
 
+fn resolve_entry_path(
+    root: &std::path::Path,
+    relative: &str,
+    directory_only: bool,
+) -> Result<PathBuf> {
+    let target = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        library::system_path(root, relative)?
+    };
+    if directory_only && !target.is_dir() {
+        Ok(target.parent().unwrap_or(root).to_path_buf())
+    } else {
+        Ok(target)
+    }
+}
+
+#[tauri::command]
+fn copy_entry_path(
+    state: State<LibraryState>,
+    path: String,
+    directory_only: bool,
+) -> Result<String> {
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    let target = resolve_entry_path(&root, &rel, directory_only)?;
+    let absolute = target.to_string_lossy().into_owned();
+    platform::copy_text(&absolute)?;
+    Ok(absolute)
+}
+
 #[tauri::command]
 fn open_system_entry(state: State<LibraryState>, path: String, reveal: bool) -> Result<()> {
-    state.with_root(|root| {
-        let target = library::system_path(root, &path)?;
-        let mut command = std::process::Command::new("/usr/bin/open");
-        if reveal {
-            command.arg("-R");
-        }
-        let status = command
-            .arg(target)
-            .status()
-            .map_err(|error| error.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("无法打开文件。".into())
-        }
-    })
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    let target = library::system_path(&root, &rel)?;
+    platform::open(&target, reveal, "无法打开文件。")
 }
 
 #[tauri::command]
 fn quick_look_entry(state: State<LibraryState>, path: String) -> Result<()> {
-    let target = state.with_root(|root| library::system_path(root, &path))?;
-    let mut preview = std::process::Command::new("/usr/bin/qlmanage")
-        .arg("-p")
-        .arg(target)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    std::thread::spawn(move || {
-        let _ = preview.wait();
-    });
-    Ok(())
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    let target = library::system_path(&root, &rel)?;
+    platform::preview(&target)
 }
 
 #[tauri::command]
 fn list_history(state: State<LibraryState>, path: String) -> Result<Vec<HistoryItem>> {
-    state.with_root(|root| library::history(root, &path))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::history(&root, &rel)
 }
 
 #[tauri::command]
@@ -309,7 +348,8 @@ fn restore_history(
     id: String,
     expected: String,
 ) -> Result<()> {
-    state.with_root(|root| library::restore_history(root, &path, &id, &expected))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::restore_history(&root, &rel, &id, &expected)
 }
 
 #[tauri::command]
@@ -319,12 +359,14 @@ fn store_attachment(
     name: String,
     data: String,
 ) -> Result<String> {
-    state.with_root(|root| library::store_attachment(root, &path, &name, &data))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::store_attachment(&root, &rel, &name, &data)
 }
 
 #[tauri::command]
 fn read_image(state: State<LibraryState>, path: String, link: String) -> Result<Attachment> {
-    state.with_root(|root| library::read_image(root, &path, &link))
+    let (root, rel, _) = state.resolve_document_target(&path)?;
+    library::read_image(&root, &rel, &link)
 }
 
 #[tauri::command]
@@ -333,20 +375,21 @@ fn open_document_link(
     path: String,
     link: String,
 ) -> Result<Option<String>> {
-    state.with_root(|root| {
-        let target = library::resolve_link(root, &path, &link)?;
-        if let Some(document) = library::linked_document(root, &target) {
-            return Ok(Some(document));
+    let (root, rel, is_server) = state.resolve_document_target(&path)?;
+    let target = library::resolve_link(&root, &rel, &link)?;
+    if let Some(document) = library::linked_document(&root, &target) {
+        if is_server {
+            if let Some(file_name) = document.strip_prefix("servers/") {
+                return Ok(Some(format!(
+                    "{}{file_name}",
+                    server_hub::MANIFEST_PATH_PREFIX
+                )));
+            }
         }
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg(target)
-            .status()
-            .map_err(|error| error.to_string())?;
-        if !status.success() {
-            return Err("无法打开附件。".into());
-        }
-        Ok(None)
-    })
+        return Ok(Some(document));
+    }
+    platform::open(&target, false, "无法打开附件。")?;
+    Ok(None)
 }
 
 #[tauri::command]
@@ -357,20 +400,276 @@ fn open_external_link(url: String) -> Result<()> {
     {
         return Err("不支持此类外部链接。".into());
     }
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg(url)
-        .status()
-        .map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("无法打开链接。".into())
+    platform::open(std::path::Path::new(&url), false, "无法打开链接。")
+}
+
+#[tauri::command]
+fn list_knowledge_bases(state: State<LibraryState>) -> Result<Vec<KnowledgeBaseInfo>> {
+    let active = state.root.lock().map_err(|e| e.to_string())?.clone();
+    knowledge_bases::list_knowledge_bases(&state.knowledge_bases_file(), active.as_deref())
+}
+
+#[tauri::command]
+fn save_knowledge_base(
+    state: State<LibraryState>,
+    input: KnowledgeBaseInput,
+) -> Result<KnowledgeBaseInfo> {
+    let active = state.root.lock().map_err(|e| e.to_string())?.clone();
+    knowledge_bases::save_knowledge_base(&state.knowledge_bases_file(), active.as_deref(), input)
+}
+
+#[tauri::command]
+fn set_knowledge_base_hidden(
+    state: State<LibraryState>,
+    id: String,
+    hidden: bool,
+) -> Result<KnowledgeBaseInfo> {
+    let active = state.root.lock().map_err(|e| e.to_string())?.clone();
+    knowledge_bases::set_knowledge_base_hidden(
+        &state.knowledge_bases_file(),
+        active.as_deref(),
+        &id,
+        hidden,
+    )
+}
+
+#[tauri::command]
+fn delete_knowledge_base(state: State<LibraryState>, id: String) -> Result<()> {
+    let active = state.root.lock().map_err(|e| e.to_string())?.clone();
+    knowledge_bases::delete_knowledge_base(&state.knowledge_bases_file(), active.as_deref(), &id)
+}
+
+#[tauri::command]
+fn list_kb_entries(state: State<LibraryState>, path: String) -> Result<Vec<Entry>> {
+    let active = state.root.lock().map_err(|e| e.to_string())?.clone();
+    knowledge_bases::list_entries_for_kb(&state.knowledge_bases_file(), active.as_deref(), &path)
+}
+
+#[tauri::command]
+async fn pick_folder_path(app: tauri::AppHandle) -> Result<Option<String>> {
+    let folder = app
+        .dialog()
+        .file()
+        .set_title("选择知识库目录")
+        .blocking_pick_folder();
+    let Some(folder) = folder else {
+        return Ok(None);
+    };
+    let folder = folder.into_path().map_err(|error| error.to_string())?;
+    let resolved = crate::platform::canonicalize(&folder).unwrap_or(folder);
+    resolved
+        .to_str()
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(|| "文件夹路径无法读取。".into())
+}
+
+#[tauri::command]
+fn list_server_envs() -> Result<Vec<String>> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::list_server_envs(&hub)
+}
+#[tauri::command]
+fn add_server_env(env: String) -> Result<Vec<String>> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::add_server_env(&hub, &env)
+}
+
+#[tauri::command]
+fn remove_server_env(env: String) -> Result<Vec<String>> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::remove_server_env(&hub, &env)
+}
+
+#[tauri::command]
+fn list_servers() -> Result<Vec<ServerSummary>> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::list_servers(&hub)
+}
+
+#[tauri::command]
+fn list_servers_report() -> Result<ServerListResult> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::list_servers_with_issues(&hub)
+}
+
+#[tauri::command]
+fn save_server(input: ServerUpsertInput) -> Result<ServerSummary> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::save_server(&hub, input)
+}
+
+#[tauri::command]
+fn delete_server(id: String) -> Result<()> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::delete_server(&hub, &id)
+}
+
+#[tauri::command]
+fn list_password_book() -> Result<Vec<PasswordEntry>> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::list_password_book(&hub)
+}
+
+#[tauri::command]
+fn save_password_entry(input: PasswordEntryInput) -> Result<PasswordEntry> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::save_password_entry(&hub, input)
+}
+
+#[tauri::command]
+fn delete_password_entry(id: String) -> Result<()> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::delete_password_entry(&hub, &id)
+}
+
+#[tauri::command]
+fn check_gitignore_status() -> Result<GitIgnoreStatus> {
+    let hub = server_hub::global_hub_dir()?;
+    Ok(server_hub::check_gitignore_status(&hub))
+}
+
+#[tauri::command]
+fn migrate_password_book() -> Result<GitIgnoreStatus> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::migrate_password_book_to_vault(&hub)
+}
+
+#[tauri::command]
+fn clear_known_host(id: String) -> Result<usize> {
+    let hub = server_hub::global_hub_dir()?;
+    server_hub::clear_known_host(&hub, &id)
+}
+
+#[tauri::command]
+async fn pick_private_key_path(app: tauri::AppHandle) -> Result<Option<String>> {
+    let mut dialog = app.dialog().file().set_title("选择 SSH 私钥文件");
+    if let Ok(home) = hub::home() {
+        let ssh_dir = home.join(".ssh");
+        if ssh_dir.is_dir() {
+            dialog = dialog.set_directory(ssh_dir);
+        }
+    }
+    let file = dialog.blocking_pick_file();
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|error| error.to_string())?;
+    path.to_str()
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(|| "私钥路径无法读取。".into())
+}
+
+#[tauri::command]
+async fn test_server_connection(app: tauri::AppHandle, id: String) -> Result<ConnectionTestResult> {
+    let hub = server_hub::global_hub_dir()?;
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        server_hub::test_server_connection(&hub, &id, &resources)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_ssh_terminal(id: String) -> Result<()> {
+    #[cfg(windows)]
+    return server_hub::open_terminal(&hub::global()?, &id);
+    #[cfg(not(windows))]
+    Err(format!("当前平台不支持此终端入口：{id}"))
+}
+
+#[cfg(target_os = "macos")]
+fn disable_macos_autocorrect() {
+    use objc2_foundation::{NSString, NSUserDefaults};
+
+    let defaults = NSUserDefaults::standardUserDefaults();
+    for key in [
+        "WebAutomaticSpellingCorrectionEnabled",
+        "WebContinuousSpellCheckingEnabled",
+        "NSAutomaticSpellingCorrectionEnabled",
+        "NSAutomaticCapitalizationEnabled",
+        "NSAutomaticInlinePredictionEnabled",
+        "NSAutomaticPeriodSubstitutionEnabled",
+    ] {
+        defaults.setBool_forKey(false, &NSString::from_str(key));
     }
 }
 
+#[tauri::command]
+fn read_legacy_settings(
+    state: State<LibraryState>,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    legacy_settings(&state.preference)
+}
+fn legacy_settings(
+    preference: &std::path::Path,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    let path = preference.with_file_name("legacy-localstorage-import.json");
+    if !hub::exists(&path)? {
+        return Ok(None);
+    }
+    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn confirm_legacy_settings(state: State<LibraryState>) -> Result<()> {
+    let path = state
+        .preference
+        .with_file_name("legacy-localstorage-import.json");
+    if !hub::exists(&path)? {
+        return Err("导入文件不存在".into());
+    }
+    let imported = path.with_extension("json.imported");
+    if hub::exists(&imported)? {
+        return Err("导入确认文件已存在，请核对备份".into());
+    }
+    fs::rename(&path, imported).map_err(|e| e.to_string())
+}
 fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    if std::env::args().nth(1).as_deref() == Some("--migration-session") {
+        if let Err(e) = server_hub::migration_session() {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    // Headless diagnostics run before any WebView, preferences or application setup.
+    if std::env::args().nth(1).as_deref() == Some("--resource-probe") {
+        let exe = std::env::current_exe().unwrap();
+        let resource = exe.parent().unwrap().to_path_buf();
+        #[cfg(target_os = "macos")]
+        let resource = resource.parent().unwrap().join("Resources");
+        let Some(entry) = server_hub::find_mcp_probe_script(Some(&resource)) else {
+            std::process::exit(2)
+        };
+        if let (Some(root), Some(id)) = (std::env::args_os().nth(2), std::env::args().nth(3)) {
+            match server_hub::test_server_connection(std::path::Path::new(&root), &id, &resource) {
+                Ok(result) => {
+                    println!("{}", serde_json::to_string(&result).unwrap());
+                    if !result.ok {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        println!("{}", entry.display());
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    disable_macos_autocorrect();
+
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(target_os = "macos")]
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    #[cfg(target_os = "macos")]
+    let builder = builder
         .menu(|app| {
             let menu = Menu::default(app)?;
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
@@ -379,30 +678,35 @@ fn main() {
                     application.remove_at(count - 1)?;
                 }
                 let quit =
-                    MenuItem::with_id(app, "znote-quit", "退出 ZNote", true, Some("CmdOrCtrl+Q"))?;
+                    MenuItem::with_id(app, "zloft-quit", "退出 ZLoft", true, Some("CmdOrCtrl+Q"))?;
                 application.append(&quit)?;
             }
             Ok(menu)
         })
         .on_menu_event(|app, event| {
-            if event.id() == "znote-quit" {
+            if event.id() == "zloft-quit" {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.close();
                 } else {
                     app.exit(0);
                 }
             }
-        })
+        });
+    builder
         .setup(|app| {
             let config = app.path().app_config_dir()?;
             #[cfg(debug_assertions)]
-            let config = std::env::var_os("ZNOTE_DEV_CONFIG_DIR")
-                .map(PathBuf::from)
+            let config = hub::setting("DEV_CONFIG_DIR")
+                .map(|p| hub::expand(&hub::home()?, &p))
+                .transpose()
+                .map_err(std::io::Error::other)?
                 .unwrap_or(config);
             app.manage(LibraryState::new(config.join("library-path")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            read_legacy_settings,
+            confirm_legacy_settings,
             current_library,
             select_library,
             recent_libraries,
@@ -423,6 +727,7 @@ fn main() {
             restore_trash,
             delete_trash,
             clear_trash,
+            copy_entry_path,
             open_system_entry,
             quick_look_entry,
             list_history,
@@ -431,13 +736,46 @@ fn main() {
             read_image,
             open_document_link,
             open_external_link,
+            list_knowledge_bases,
+            save_knowledge_base,
+            set_knowledge_base_hidden,
+            delete_knowledge_base,
+            list_kb_entries,
+            pick_folder_path,
+            list_server_envs,
+            add_server_env,
+            remove_server_env,
+            list_servers,
+            list_servers_report,
+            save_server,
+            delete_server,
+            list_password_book,
+            save_password_entry,
+            delete_password_entry,
+            check_gitignore_status,
+            migrate_password_book,
+            clear_known_host,
+            pick_private_key_path,
+            test_server_connection,
+            open_ssh_terminal,
         ])
         .run(tauri::generate_context!())
-        .expect("could not run ZNote");
+        .expect("could not run ZLoft");
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn null_or_invalid_settings_do_not_look_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("legacy-localstorage-import.json");
+        assert!(super::legacy_settings(&config).unwrap().is_none());
+        for raw in ["null", "[]", "{", r#"{"theme":false}"#] {
+            std::fs::write(&config, raw).unwrap();
+            assert!(super::legacy_settings(&config).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), raw);
+        }
+    }
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -510,6 +848,8 @@ mod tests {
             "yaml",
             "properties",
             "java",
+            "mmd",
+            "mermaid",
         ] {
             let path = library::create(root, "", "示例", format, "").unwrap();
             assert_eq!(path, format!("示例.{format}"));
@@ -696,7 +1036,7 @@ mod tests {
         let state = LibraryState::new(configuration);
         state
             .with_root(|root| {
-                assert_eq!(root, fs::canonicalize(&folder).unwrap());
+                assert_eq!(root, crate::platform::canonicalize(&folder).unwrap());
                 assert_eq!(library::tree(root)?[0].children[0].name, "登录.md");
                 Ok(())
             })
@@ -706,7 +1046,7 @@ mod tests {
     #[test]
     fn quick_notes_use_the_selected_folder_without_overwriting() {
         let folder = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(folder.path()).unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
         library::create(&root, "", "project", "folder", "").unwrap();
         let existing = root.join("project/未命名笔记.txt");
         fs::write(&existing, b"existing").unwrap();
@@ -730,7 +1070,7 @@ mod tests {
     #[test]
     fn history_belongs_to_the_trashed_document_when_a_name_is_reused() {
         let folder = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(folder.path()).unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
         let path = library::create(
             &root,
             "",
@@ -782,7 +1122,7 @@ mod tests {
     #[test]
     fn folder_rename_keeps_descendant_history() {
         let folder = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(folder.path()).unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
         let parent = library::create(&root, "", "journal", "folder", "").unwrap();
         let subfolder = library::create(&root, &parent, "2026", "folder", "").unwrap();
         let path = library::create(
@@ -811,7 +1151,7 @@ mod tests {
     #[test]
     fn attachments_follow_moved_notes_and_external_edits_are_preserved() {
         let folder = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(folder.path()).unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
         library::create(&root, "", "archive", "folder", "").unwrap();
         let path = library::create(&root, "", "notes", "note", "").unwrap();
         let link =
@@ -828,7 +1168,7 @@ mod tests {
         let moved = library::move_document(&root, &path, "archive").unwrap();
         let note = fs::read_to_string(root.join(&moved)).unwrap();
         let updated_link = note.split_once('(').unwrap().1.strip_suffix(')').unwrap();
-        assert!(updated_link.starts_with("../.znote/"));
+        assert!(updated_link.starts_with("../.zloft/"));
         assert_eq!(
             library::read_image(&root, &moved, updated_link)
                 .unwrap()
@@ -838,7 +1178,89 @@ mod tests {
         assert!(library::save(&root, &moved, "", &version).is_err());
         assert_eq!(fs::read_to_string(root.join(&moved)).unwrap(), note);
         assert!(library::read(&root, "../outside.md").is_err());
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&root, root.join("external")).unwrap();
         assert!(library::read(&root, "external/archive/notes.md").is_err());
+    }
+
+    #[test]
+    fn rename_can_change_format_while_preserving_default_extension() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
+        let path =
+            library::create(&root, "", "草稿", "txt", &STANDARD.encode("# 标题\n正文")).unwrap();
+        let initial = library::read(&root, &path).unwrap();
+        let saved_version = library::save(
+            &root,
+            &path,
+            &STANDARD.encode("# 标题\n更新后的正文"),
+            &initial.version,
+        )
+        .unwrap();
+        let snapshot = library::history(&root, &path).unwrap().pop().unwrap();
+
+        // Explicit new extension changes file format and keeps history.
+        let as_markdown = library::rename(&root, &path, "草稿.md").unwrap();
+        assert_eq!(as_markdown, "草稿.md");
+        assert!(library::history(&root, &as_markdown)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == snapshot.id));
+        library::restore_history(&root, &as_markdown, &snapshot.id, &saved_version).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(&as_markdown)).unwrap(),
+            "# 标题\n正文"
+        );
+
+        // Changing to other supported or custom extensions works directly.
+        let as_sql = library::rename(&root, &as_markdown, "查询.sql").unwrap();
+        assert_eq!(as_sql, "查询.sql");
+        let as_csv = library::rename(&root, &as_sql, "数据.csv").unwrap();
+        assert_eq!(as_csv, "数据.csv");
+        let as_toml = library::rename(&root, &as_csv, "配置.toml").unwrap();
+        assert_eq!(as_toml, "配置.toml");
+
+        // Omitting extension or using numeric dot versions preserves the current extension.
+        let renamed_plain = library::rename(&root, &as_toml, "应用配置").unwrap();
+        assert_eq!(renamed_plain, "应用配置.toml");
+        let renamed_version = library::rename(&root, &renamed_plain, "方案v1.2").unwrap();
+        assert_eq!(renamed_version, "方案v1.2.toml");
+        let renamed_date = library::rename(&root, &renamed_version, "2026.12").unwrap();
+        assert_eq!(renamed_date, "2026.12.toml");
+
+        // Trailing dots are rejected.
+        assert!(library::rename(&root, &renamed_date, "无效.").is_err());
+
+        // Extensionless files can acquire an extension directly.
+        fs::write(root.join("LICENSE"), "MIT").unwrap();
+        assert_eq!(
+            library::rename(&root, "LICENSE", "LICENSE.md").unwrap(),
+            "LICENSE.md"
+        );
+    }
+
+    #[test]
+    fn resolve_entry_path_returns_absolute_file_and_directory_paths() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(folder.path()).unwrap();
+        let sub = library::create(&root, "", "项目资料", "folder", "").unwrap();
+        let nested = library::create(&root, &sub, "说明", "md", "").unwrap();
+        let top = library::create(&root, "", "根笔记", "md", "").unwrap();
+
+        assert_eq!(resolve_entry_path(&root, "", true).unwrap(), root);
+        assert_eq!(
+            resolve_entry_path(&root, &sub, true).unwrap(),
+            root.join("项目资料")
+        );
+        assert_eq!(
+            resolve_entry_path(&root, &nested, false).unwrap(),
+            root.join("项目资料/说明.md")
+        );
+        assert_eq!(
+            resolve_entry_path(&root, &nested, true).unwrap(),
+            root.join("项目资料")
+        );
+        assert_eq!(resolve_entry_path(&root, &top, true).unwrap(), root);
+        assert!(resolve_entry_path(&root, "../escape", true).is_err());
     }
 }

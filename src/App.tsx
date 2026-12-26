@@ -1,27 +1,43 @@
-import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { shortcut, fileManager, isMac } from './platform'
+import { preference } from './preferences'
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, ChevronDown, ChevronRight, CircleCheck, Clock, Columns2, Crosshair,
+  AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, ChevronDown, ChevronRight, CircleCheck, Clock, Columns2, Copy, Crosshair, Database,
   FileCode2, FilePlus2, FileSpreadsheet, FileText, FolderMinus, FolderOpen, FolderPlus, Folders,
-  History, Keyboard, ListTree, Maximize2, Minimize2, MoreHorizontal, Palette, PanelLeft, Pencil, Plus,
-  RefreshCw, Search, Sparkles, Star, Terminal, Trash2, WrapText, X,
+  History, KeyRound, Keyboard, ListTree, Maximize2, Minimize2, Moon, MoreHorizontal, Palette, PanelLeft, Pencil, Plus,
+  RefreshCw, Search, Server, Settings2, Sparkles, Star, Sun, Terminal, Trash2, WrapText, X,
 } from 'lucide-react'
 import {
   api, desktop, developerFormats, displayName, documentKind, DocumentSession, explain, nameOf, parentOf,
   type Entry, type HistoryItem, type NewEntryKind, type NewFileFormat, type SearchHit, type SearchTarget, type TrashItem,
 } from './api'
-import { Dialog, KindIcon } from './ui'
+import { Dialog, KindIcon, NO_AUTOCORRECT } from './ui'
+import {
+  contextMenuLayout, prefersReducedMotion, scrollBehavior, useClosingValue, useSlidingIndicator, useTransientTrigger,
+} from './motion'
 import { nextListIndex } from './listNavigation'
 import { searchLibrary } from './librarySearch'
 import { literalMatches } from './textSearch'
 import ThemePicker from './ThemePicker'
 import {
-  WorkspaceBadge, WorkspacePopover, WorkspaceTrigger, loadPinnedWorkspaces, savePinnedWorkspaces,
+  WorkspacePopover, WorkspaceTrigger, loadPinnedWorkspaces, savePinnedWorkspaces,
 } from './WorkspaceSwitcher'
 import { SeasonAmbient, SeasonIcon } from './SeasonDecor'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
 import ShortcutsDialog from './ShortcutsDialog'
-import { isDarkTheme, readSeason, readTheme, resolveSeason, saveSeason, saveTheme, seasonMeta, seasons, themes } from './themes'
+import ServerHubPanel, { type ServerHubTab } from './ServerHubPanel'
+import KnowledgeBasePanel from './KnowledgeBasePanel'
+import {
+  envTone,
+  formatEnvLabel,
+  kbApi,
+  serverApi,
+  type KnowledgeBaseInfo,
+  type ServerManifestIssue,
+  type ServerSummary,
+} from './serverApi'
+import { applyDocumentTheme, isDarkTheme, readSeason, readTheme, resolveSeason, saveSeason, saveTheme, seasonMeta, seasons, themeMeta, themes } from './themes'
 import { mediaZoomLimits, readTextWrap, readTextZoom, saveViewPreferences, stepZoom, textZoomLimits, zoomKey, type ZoomStep } from './viewControls'
 import {
   formatRelativeTime, loadWorkspaceState, pruneMissingPaths, recordOpenTab, recordRecentFile,
@@ -34,7 +50,7 @@ const TextEditor = lazy(() => import('./TextEditor'))
 const FilePreview = lazy(() => import('./FilePreview'))
 type SaveStatus = 'saved' | 'waiting' | 'saving' | 'error'
 type Heading = { id: string; level: number; text: string }
-type ToastItem = { id: number; message: string; actionLabel?: string; onAction?: () => void }
+type ToastItem = { id: number; message: string; actionLabel?: string; onAction?: () => void; closing?: boolean }
 type Modal =
   | { type: 'create'; kind: NewEntryKind }
   | { type: 'rename' | 'trash'; entry: Entry }
@@ -45,13 +61,13 @@ type Modal =
 const emptyHits: SearchHit[] = []
 const names: Record<NewEntryKind, string> = { note: '笔记', sheet: '表格', folder: '文件夹' }
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
-const sidebarWidthKey = 'znote.sidebarWidth'
+const sidebarWidthKey = 'zloft.sidebarWidth'
 const minSidebarWidth = 190
 const maxSidebarWidth = 600
 const clampSidebarWidth = (width: number) => Math.min(maxSidebarWidth, Math.max(minSidebarWidth, width))
 function readSidebarWidth() {
   try {
-    const stored = window.localStorage.getItem(sidebarWidthKey)
+    const stored = preference(sidebarWidthKey)
     const width = Number(stored)
     return stored && Number.isFinite(width) ? clampSidebarWidth(width) : 264
   } catch { return 264 }
@@ -59,6 +75,34 @@ function readSidebarWidth() {
 const isInside = (path: string, folder: string) => path === folder || path.startsWith(folder + '/')
 const allDocuments = (entries: Entry[]): Entry[] =>
   entries.flatMap(entry => entry.kind === 'folder' ? allDocuments(entry.children) : [entry])
+function findEntry(list: Entry[], path: string): Entry | null {
+  for (const entry of list) {
+    if (entry.path === path) return entry
+    if (entry.kind === 'folder') {
+      const found = findEntry(entry.children, path)
+      if (found) return found
+    }
+  }
+  return null
+}
+function summarizeFolder(entry: Entry) {
+  let fileCount = 0
+  let folderCount = 0
+  const sampleFiles: string[] = []
+  const walk = (children: Entry[]) => {
+    for (const child of children) {
+      if (child.kind === 'folder') {
+        folderCount += 1
+        walk(child.children)
+      } else {
+        fileCount += 1
+        if (sampleFiles.length < 3) sampleFiles.push(displayName(child.name))
+      }
+    }
+  }
+  if (entry.kind === 'folder') walk(entry.children)
+  return { fileCount, folderCount, sampleFiles }
+}
 
 const quickFormats: { format: NewFileFormat; label: string; desc: string; kind: 'note' | 'sheet' | 'text' }[] = [
   { format: 'txt', label: '纯文本', desc: '.txt 默认', kind: 'text' },
@@ -112,6 +156,8 @@ export default function App() {
   const [splitStatus, setSplitStatus] = useState<SaveStatus>('saved')
   const [splitReadOnly, setSplitReadOnly] = useState<'none' | 'left' | 'right'>('none')
   const [splitRatio, setSplitRatio] = useState(50)
+  const [splitResizing, setSplitResizing] = useState(false)
+  const [splitResetting, setSplitResetting] = useState(false)
   const splitWorkspace = useRef<HTMLDivElement>(null)
   const splitTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [error, setError] = useState('')
@@ -119,11 +165,31 @@ export default function App() {
   const working = useRef(false)
   const operationPending = useRef(false)
   const editorHost = useRef<HTMLDivElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const sidebarTabsRef = useRef<HTMLDivElement>(null)
+  const [sidebarResizing, setSidebarResizing] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [sideVisible, setSideVisible] = useState(true)
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth)
   const [focusMode, setFocusMode] = useState(false)
   const [sideMode, setSideMode] = useState<'tree' | 'outline'>('tree')
+  const [kbRefreshSpin, triggerKbRefreshSpin] = useTransientTrigger(460)
+  const [srvRefreshSpin, triggerSrvRefreshSpin] = useTransientTrigger(460)
+  const [swapSpin, triggerSwapSpin] = useTransientTrigger(220)
+  const [libraryTreeOpen, setLibraryTreeOpen] = useState(true)
+  const [serversTreeOpen, setServersTreeOpen] = useState(true)
+  const [serverHubTab, setServerHubTab] = useState<ServerHubTab | null>(null)
+  const [serverHubAction, setServerHubAction] = useState<{ type: 'new' } | { type: 'edit'; serverId: string } | null>(null)
+  const [kbPanelOpen, setKbPanelOpen] = useState(false)
+  const [kbPanelAction, setKbPanelAction] = useState<'new' | null>(null)
+  const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseInfo[]>([])
+  const [expandedKbs, setExpandedKbs] = useState<Set<string>>(() => new Set())
+  const [kbEntriesMap, setKbEntriesMap] = useState<Record<string, Entry[]>>({})
+  const [kbExpandedDirs, setKbExpandedDirs] = useState<Set<string>>(() => new Set())
+  const [sidebarServers, setSidebarServers] = useState<ServerSummary[]>([])
+  const [serverIssues, setServerIssues] = useState<ServerManifestIssue[]>([])
+  const [serverLoadError, setServerLoadError] = useState('')
+  const [passwordBookCount, setPasswordBookCount] = useState(0)
   const [query, setQuery] = useState('')
   const [searchResults, setSearchResults] = useState<{ query: string; hits: SearchHit[]; done: boolean }>({ query: '', hits: [], done: false })
   const [searchRevision, setSearchRevision] = useState(0)
@@ -136,14 +202,18 @@ export default function App() {
   const queryRef = useRef('')
   const [searchIndex, setSearchIndex] = useState(0)
   const [headings, setHeadings] = useState<Heading[]>([])
+  useSlidingIndicator(sidebarTabsRef, `${sideVisible}:${Boolean(root)}:${sideMode}:${headings.length}`)
   const [menu, setMenu] = useState<
     | { type: 'create' }
-    | { type: 'entry'; entry: Entry }
-    | { type: 'tab'; path: string; x: number; y: number }
-    | { type: 'workspace'; anchor: 'sidebar' | 'topbar' }
+    | { type: 'entry'; entry: Entry; x: number; y: number; origin: string }
+    | { type: 'root'; x: number; y: number; origin: string }
+    | { type: 'tab'; path: string; x: number; y: number; origin: string }
+    | { type: 'workspace'; anchor: 'sidebar' }
     | null
   >(null)
+  const menuState = useClosingValue(menu, 90)
   const [modal, setModal] = useState<Modal | null>(null)
+  const [trashConfirmed, setTrashConfirmed] = useState(false)
   const [input, setInput] = useState('')
   const [newFormat, setNewFormat] = useState<NewFileFormat>('txt')
   const [versions, setVersions] = useState<HistoryItem[]>([])
@@ -164,16 +234,32 @@ export default function App() {
   const documents = useMemo(() => allDocuments(entries), [entries])
   const documentSet = useMemo(() => new Set(documents.map(doc => doc.path)), [documents])
 
+  const toastTimers = useRef(new Map<number, number>())
+
+  function dismissToast(id: number) {
+    const existing = toastTimers.current.get(id)
+    if (existing !== undefined) {
+      window.clearTimeout(existing)
+      toastTimers.current.delete(id)
+    }
+    if (prefersReducedMotion()) {
+      setToasts(current => current.filter(item => item.id !== id))
+      return
+    }
+    setToasts(current => current.map(item => item.id === id ? { ...item, closing: true } : item))
+    window.setTimeout(() => {
+      setToasts(current => current.filter(item => item.id !== id))
+    }, 130)
+  }
+
   function showToast(message: string, actionLabel?: string, onAction?: () => void) {
     const id = ++toastSeq.current
     setToasts(current => [...current.slice(-2), { id, message, actionLabel, onAction }])
-    window.setTimeout(() => {
-      setToasts(current => current.filter(item => item.id !== id))
+    const timerId = window.setTimeout(() => {
+      toastTimers.current.delete(id)
+      dismissToast(id)
     }, actionLabel ? 5000 : 2600)
-  }
-
-  function dismissToast(id: number) {
-    setToasts(current => current.filter(item => item.id !== id))
+    toastTimers.current.set(id, timerId)
   }
 
   useEffect(() => { saveViewPreferences(wrap, textZoom) }, [wrap, textZoom])
@@ -193,21 +279,12 @@ export default function App() {
   }, [root, openTabs, document?.path, recents, pinned])
 
   useLayoutEffect(() => {
-    const appearance = window.matchMedia('(prefers-color-scheme: dark)')
-    const apply = () => {
-      window.document.documentElement.dataset.theme = theme === 'system'
-        ? appearance.matches ? 'obsidian' : 'cloud'
-        : theme
-    }
-    apply()
+    applyDocumentTheme(theme)
     saveTheme(theme)
     if (desktop) {
-      const nativeTheme = theme === 'system' ? null : isDarkTheme(theme) ? 'dark' : 'light'
-      void getCurrentWindow().setTheme(nativeTheme).catch(() => { /* CSS still applies. */ })
-    }
-    if (theme === 'system') {
-      appearance.addEventListener('change', apply)
-      return () => appearance.removeEventListener('change', apply)
+      const win = getCurrentWindow()
+      void win.setTheme(isDarkTheme(theme) ? 'dark' : 'light').catch(() => { /* CSS still applies. */ })
+      void win.setBackgroundColor(themeMeta[theme].chromeBg).catch(() => { /* CSS still applies. */ })
     }
   }, [theme])
 
@@ -331,6 +408,9 @@ export default function App() {
         setStatus('saved')
         if (refreshSearch && queryRef.current.trim()) setSearchRevision(revision => revision + 1)
       }
+      if (active.path.startsWith('@servers/')) {
+        void refreshServerSidebarRef.current()
+      }
     } catch (error) {
       if (active === session.current) setStatus('error')
       throw error
@@ -347,6 +427,9 @@ export default function App() {
       if (active === splitSession.current) {
         setSplitStatus('saved')
         if (refreshSearch && queryRef.current.trim()) setSearchRevision(revision => revision + 1)
+      }
+      if (active.path.startsWith('@servers/')) {
+        void refreshServerSidebarRef.current()
       }
     } catch (error) {
       if (active === splitSession.current) setSplitStatus('error')
@@ -407,7 +490,7 @@ export default function App() {
   async function run(action: () => Promise<void>, lockDocument = false) {
     if (working.current) return
     if (lockDocument && operationPending.current) {
-      setError('当前文件正在处理，请稍后重试。')
+      setError('正在保存或上传附件，请稍后重试。')
       return
     }
     working.current = true
@@ -544,6 +627,7 @@ export default function App() {
     const left = session.current
     const right = splitSession.current
     if (!left || !right || working.current) return
+    triggerSwapSpin()
     void run(async () => {
       await flushAll()
       const [nextLeft, nextRight] = await Promise.all([readSession(right.path), readSession(left.path)])
@@ -597,21 +681,256 @@ export default function App() {
     openSplit(fallbackDoc)
   }
 
-  function startSplitResize(event: ReactMouseEvent<HTMLDivElement>) {
+  function startSplitResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
     event.preventDefault()
     const container = splitWorkspace.current
     if (!container) return
+    const handle = event.currentTarget
+    handle.setPointerCapture(event.pointerId)
+    setSplitResizing(true)
+    setSplitResetting(false)
+    window.document.body.classList.add('is-resizing-col')
     const rect = container.getBoundingClientRect()
-    const onMove = (moveEvent: MouseEvent) => {
-      const ratio = ((moveEvent.clientX - rect.left) / rect.width) * 100
-      setSplitRatio(Math.min(75, Math.max(25, ratio)))
+    let latestRatio = splitRatio
+    let frame = 0
+    const onMove = (moveEvent: globalThis.PointerEvent) => {
+      latestRatio = Math.min(75, Math.max(25, ((moveEvent.clientX - rect.left) / rect.width) * 100))
+      if (frame) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        container.style.setProperty('--split-ratio', `${latestRatio}%`)
+      })
     }
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
+    const onEnd = () => {
+      if (frame) { cancelAnimationFrame(frame); frame = 0 }
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', onEnd)
+      handle.removeEventListener('pointercancel', onEnd)
+      setSplitResizing(false)
+      window.document.body.classList.remove('is-resizing-col')
+      container.style.setProperty('--split-ratio', `${latestRatio}%`)
+      setSplitRatio(latestRatio)
     }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', onEnd)
+    handle.addEventListener('pointercancel', onEnd)
+  }
+
+  function resetSplitRatio() {
+    setSplitResetting(true)
+    setSplitRatio(50)
+    splitWorkspace.current?.style.setProperty('--split-ratio', '50%')
+    window.setTimeout(() => setSplitResetting(false), 200)
+  }
+
+  function startSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const aside = sidebarRef.current
+    if (!aside) return
+    const handle = event.currentTarget
+    handle.setPointerCapture(event.pointerId)
+    setSidebarResizing(true)
+    window.document.body.classList.add('is-resizing-col')
+    const leftEdge = aside.getBoundingClientRect().left
+    let latestWidth = sidebarWidth
+    let frame = 0
+    const onMove = (moveEvent: globalThis.PointerEvent) => {
+      latestWidth = clampSidebarWidth(moveEvent.clientX - leftEdge)
+      if (frame) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        aside.style.setProperty('--sidebar-width', `${latestWidth}px`)
+      })
+    }
+    const onEnd = () => {
+      if (frame) { cancelAnimationFrame(frame); frame = 0 }
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', onEnd)
+      handle.removeEventListener('pointercancel', onEnd)
+      setSidebarResizing(false)
+      window.document.body.classList.remove('is-resizing-col')
+      aside.style.setProperty('--sidebar-width', `${latestWidth}px`)
+      setSidebarWidth(latestWidth)
+    }
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', onEnd)
+    handle.addEventListener('pointercancel', onEnd)
+  }
+
+  const refreshKnowledgeBases = async () => {
+    const list = await kbApi.list().catch(() => [] as KnowledgeBaseInfo[])
+    setKnowledgeBases(list)
+    setExpandedKbs(prev => {
+      if (prev.size > 0) return prev
+      const active = list.find(item => item.isActive && !item.hidden) ?? list.find(item => !item.hidden)
+      return active ? new Set([active.id]) : prev
+    })
+  }
+
+  const refreshServerSidebar = async () => {
+    if (!desktop) {
+      setSidebarServers([])
+      setServerIssues([])
+      setServerLoadError('')
+      setPasswordBookCount(0)
+      return true
+    }
+    try {
+      const [report, creds] = await Promise.all([
+        serverApi.listServersReport(),
+        serverApi.listPasswordBook(),
+      ])
+      setSidebarServers(report.servers)
+      setServerIssues(report.issues)
+      setServerLoadError('')
+      setPasswordBookCount(creds.length)
+      return true
+    } catch (err) {
+      setServerLoadError(explain(err))
+      return false
+    }
+  }
+
+  const refreshServerSidebarRef = useRef(refreshServerSidebar)
+  refreshServerSidebarRef.current = refreshServerSidebar
+
+  function openServerHub(tab: ServerHubTab, action: { type: 'new' } | { type: 'edit'; serverId: string } | null = null) {
+    setFocusMode(false)
+    setKbPanelOpen(false)
+    if (action?.type === 'new') setServersTreeOpen(true)
+    if (session.current?.path.startsWith('@servers/') && session.current.dirty) {
+      void flushAll().catch(error => setError(explain(error)))
+    }
+    setServerHubTab(tab)
+    setServerHubAction(action)
+  }
+
+  useEffect(() => {
+    if (!desktop) return
+    void refreshKnowledgeBases()
+  }, [root, kbPanelOpen])
+
+  useEffect(() => {
+    if (!desktop) {
+      setSidebarServers([])
+      setServerIssues([])
+      setServerLoadError('')
+      setPasswordBookCount(0)
+      return
+    }
+    let active = true
+    void Promise.all([
+      serverApi.listServersReport(),
+      serverApi.listPasswordBook(),
+    ]).then(([report, creds]) => {
+      if (!active) return
+      setSidebarServers(report.servers)
+      setServerIssues(report.issues)
+      setServerLoadError('')
+      setPasswordBookCount(creds.length)
+    }).catch(err => {
+      if (!active) return
+      setServerLoadError(explain(err))
+    })
+    return () => { active = false }
+  }, [serverHubTab])
+
+  useEffect(() => {
+    if (!desktop) return
+    const onWindowFocus = () => {
+      void refreshServerSidebarRef.current()
+    }
+    window.addEventListener('focus', onWindowFocus)
+    return () => window.removeEventListener('focus', onWindowFocus)
+  }, [])
+
+  async function toggleKbNode(kb: KnowledgeBaseInfo) {
+    const isCurrentlyExpanded = expandedKbs.has(kb.id)
+    setExpandedKbs(prev => {
+      const next = new Set(prev)
+      if (next.has(kb.id)) next.delete(kb.id)
+      else next.add(kb.id)
+      return next
+    })
+    if (!isCurrentlyExpanded && !kb.isActive && kb.exists && !kbEntriesMap[kb.path]) {
+      const list = await kbApi.listEntries(kb.path).catch(() => [] as Entry[])
+      setKbEntriesMap(prev => ({ ...prev, [kb.path]: list }))
+    }
+  }
+
+  async function openEntryFromKb(kb: KnowledgeBaseInfo, filePath: string) {
+    if (kb.path === root) {
+      open(filePath)
+      return
+    }
+    await run(async () => {
+      await flushAll()
+      const switched = await api.switchLibrary(kb.path)
+      setModal(null)
+      setMenu(null)
+      setKbPanelOpen(false)
+      setServerHubTab(null)
+      showDocument(null)
+      setRoot(switched)
+      setSelected(null)
+      updateSearch('')
+      setExpanded(new Set())
+      setSideMode('tree')
+      setSideVisible(true)
+      setTrash([])
+      setVersions([])
+      const [list, recentsList] = await Promise.all([refresh(), api.recentLibraries().catch(() => [] as string[])])
+      setRecentLibraries(recentsList)
+      await load(filePath, true)
+      reveal(filePath)
+      setExpandedKbs(prev => new Set([...prev, kb.id]))
+      showToast(`已切换到「${kb.name}」`)
+      void list
+    }, true)
+  }
+
+  function renderExternalKbTree(kb: KnowledgeBaseInfo, list: Entry[], depth = 1) {
+    return list.map(entry => {
+      const key = `${kb.path}::${entry.path}`
+      const isOpenDir = entry.kind === 'folder' && kbExpandedDirs.has(key)
+      return (
+        <div key={key}>
+          <div className="tree-row" style={{ paddingLeft: 18 + depth * 14 }}>
+            {entry.kind === 'folder' ? (
+              <button
+                type="button"
+                className="tree-label"
+                onClick={() => setKbExpandedDirs(prev => {
+                  const next = new Set(prev)
+                  if (next.has(key)) next.delete(key)
+                  else next.add(key)
+                  return next
+                })}
+              >
+                <ChevronRight size={13} className="chevron-icon" data-open={isOpenDir ? 'true' : undefined} />
+                <KindIcon kind="folder" size={14} />
+                <span>{entry.name}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="tree-label"
+                title={`${kb.name}/${entry.path}`}
+                onClick={() => void openEntryFromKb(kb, entry.path)}
+              >
+                <KindIcon kind={entry.kind} size={14} />
+                <span>{displayName(entry.name)}</span>
+              </button>
+            )}
+          </div>
+          {isOpenDir && entry.children.length > 0 && (
+            <div className="tree-children">{renderExternalKbTree(kb, entry.children, depth + 1)}</div>
+          )}
+        </div>
+      )
+    })
   }
 
   function open(path: string, revealResult = false, location?: SearchTarget, recordNav = true) {
@@ -619,6 +938,8 @@ export default function App() {
     function finishOpen() {
       if (location) setTarget(location)
       setModal(null)
+      setServerHubTab(null)
+      setKbPanelOpen(false)
       if (revealResult) {
         updateSearch('')
         setSideMode('tree')
@@ -703,11 +1024,11 @@ export default function App() {
     showToast(already ? '已取消收藏' : '已添加到收藏夹')
   }
 
-  function toggleWorkspaceMenu(anchor?: 'sidebar' | 'topbar') {
-    const resolvedAnchor = anchor ?? (sideVisible ? 'sidebar' : 'topbar')
+  function toggleWorkspaceMenu() {
+    if (!sideVisible) setSideVisible(true)
     setMenu(current => {
-      if (current?.type === 'workspace' && (!anchor || current.anchor === resolvedAnchor)) return null
-      return { type: 'workspace', anchor: resolvedAnchor }
+      if (current?.type === 'workspace') return null
+      return { type: 'workspace', anchor: 'sidebar' }
     })
     void api.recentLibraries().then(setRecentLibraries).catch(error => setError(explain(error)))
   }
@@ -745,7 +1066,7 @@ export default function App() {
 
   async function pickLibrary(recent?: string) {
     await run(async () => {
-      if (!desktop) throw new Error('请在 ZNote 桌面窗口中选择本地文件夹。')
+      if (!desktop) throw new Error('请在 ZLoft 桌面窗口中选择本地文件夹。')
       await flushAll()
       const path = recent ? await api.switchLibrary(recent) : await api.select()
       if (!path) return
@@ -780,7 +1101,7 @@ export default function App() {
     void currentWindow.onCloseRequested(async event => {
       event.preventDefault()
       if (working.current || operationPending.current) {
-        setError('当前文件正在处理，请稍后关闭窗口。')
+        setError('正在保存或上传附件，请稍后关闭窗口。')
         return
       }
       working.current = true
@@ -798,6 +1119,7 @@ export default function App() {
   function prompt(next: Modal, value = '') {
     setMenu(null)
     setInput(value)
+    setTrashConfirmed(false)
     if (next.type === 'create') setNewFormat(next.kind === 'sheet' ? 'xlsx' : 'txt')
     if (next.type !== 'reload' && status !== 'error') setError('')
     setModal(next)
@@ -889,17 +1211,18 @@ export default function App() {
     return selected.kind === 'folder' ? selected.path : parentOf(selected.path)
   }
 
-  function create(kind: NewEntryKind, name?: string, explicitFormat?: NewFileFormat) {
+  function create(kind: NewEntryKind, name?: string, explicitFormat?: NewFileFormat, parentOverride?: string) {
     if (name !== undefined && !name.trim()) return
     void run(async () => {
       await flush()
+      const parent = parentOverride ?? destination()
       const format: NewEntryKind | NewFileFormat = kind === 'folder'
         ? 'folder'
         : (explicitFormat ?? (name === undefined ? 'txt' : newFormat))
       const bytes = format === 'xlsx' ? await (await import('./workbook')).createWorkbook() : undefined
       const path = name === undefined
-        ? await api.createUntitled(destination(), format === 'folder' ? 'txt' : format, bytes)
-        : await api.create(destination(), name, format, bytes)
+        ? await api.createUntitled(parent, format === 'folder' ? 'txt' : format, bytes)
+        : await api.create(parent, name, format, bytes)
       await refresh()
       reveal(path)
       updateSearch('')
@@ -933,17 +1256,21 @@ export default function App() {
       setRecents(items => items.map(item => ({ ...item, path: remapPath(item.path, entry.path, target) })))
       setPinned(items => items.map(path => remapPath(path, entry.path, target)))
       setNavHistory(items => items.map(path => remapPath(path, entry.path, target)))
-      if (old && isInside(old.path, entry.path)) await load(target + old.path.slice(entry.path.length), false)
-      else if (selected && isInside(selected.path, entry.path)) {
-        const path = target + selected.path.slice(entry.path.length)
-        setSelected({ ...selected, path, name: nameOf(path) })
+      if (old && isInside(old.path, entry.path)) {
+        await refresh()
+        await load(target + old.path.slice(entry.path.length), false)
+      } else {
+        if (selected && isInside(selected.path, entry.path)) {
+          const path = target + selected.path.slice(entry.path.length)
+          setSelected({ ...selected, path, name: nameOf(path), kind: selected.kind === 'folder' ? 'folder' : documentKind(path) })
+        }
+        await refresh()
       }
       if (oldSplit && isInside(oldSplit.path, entry.path)) {
         const { doc } = await readSession(target + oldSplit.path.slice(entry.path.length))
         showSplitDocument(doc)
       }
       setExpanded(paths => new Set([...paths].map(path => isInside(path, entry.path) ? target + path.slice(entry.path.length) : path)))
-      await refresh()
       setModal(null)
       showToast(`已重命名为「${nameOf(target)}」`)
     }, true)
@@ -1051,16 +1378,40 @@ export default function App() {
     setSelected({ path: document.path, name: nameOf(document.path), kind: documentKind(document.path), children: [] })
   }
 
+  function openEntryContextMenu(event: ReactMouseEvent, entry: Entry) {
+    event.preventDefault()
+    event.stopPropagation()
+    const resolved = findEntry(entries, entry.path) ?? entry
+    setSelected(resolved)
+    const estimatedHeight = resolved.kind === 'folder' ? 320 : 440
+    setMenu({ type: 'entry', entry: resolved, ...contextMenuLayout(event.clientX, event.clientY, 212, estimatedHeight) })
+  }
+
+  function openRootContextMenu(event: ReactMouseEvent) {
+    event.preventDefault()
+    event.stopPropagation()
+    setSelected(null)
+    setMenu({ type: 'root', ...contextMenuLayout(event.clientX, event.clientY, 216, 290) })
+  }
+
+  function copyAbsolutePath(path: string, directoryOnly = false) {
+    setMenu(null)
+    void run(async () => {
+      await api.copyPath(path, directoryOnly)
+      showToast(directoryOnly ? '已复制目录绝对路径' : '已复制绝对路径')
+    })
+  }
+
   function tree(items: Entry[], level = 0) {
     return items.map(entry => {
       const folder = entry.kind === 'folder'
       const openFolder = expanded.has(entry.path)
-      const isPinned = !folder && pinned.includes(entry.path)
       return (
         <div key={entry.path} role="none">
           <div
-            className={'tree-row' + (selected?.path === entry.path ? ' is-selected' : '') + (document?.path === entry.path ? ' is-open' : '') + (drop === entry.path ? ' is-drop' : '')}
+            className={'tree-row' + (selected?.path === entry.path ? ' is-selected' : '') + (document?.path === entry.path ? ' is-open' : '') + (drop === entry.path ? ' is-drop' : '') + (dragged === entry.path ? ' is-dragging' : '')}
             style={{ paddingLeft: 6 + level * 15 }}
+            onContextMenu={event => openEntryContextMenu(event, entry)}
             onDragOver={event => {
               if (!folder || !dragged) return
               event.preventDefault()
@@ -1086,39 +1437,26 @@ export default function App() {
               onDragEnd={() => { setDragged(''); setDrop(null) }}
               aria-current={!folder && document?.path === entry.path ? 'page' : undefined}
               onClick={() => folder ? toggleFolder(entry) : open(entry.path)}
-              onContextMenu={event => { event.preventDefault(); setSelected(entry); setMenu({ type: 'entry', entry }) }}
             >
-              <span className="tree-caret">{folder && (openFolder ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}</span>
+              <span className="tree-caret">{folder && <ChevronRight size={13} className="chevron-icon" data-open={openFolder ? 'true' : undefined} />}</span>
               <KindIcon kind={entry.kind} size={15} />
               <span>{folder ? entry.name : displayName(entry.name)}</span>
             </button>
             <button
               className="icon-button row-menu"
               aria-label={`${entry.name}的操作`}
-              onClick={() => { setSelected(entry); setMenu(menu?.type === 'entry' && menu.entry.path === entry.path ? null : { type: 'entry', entry }) }}
+              onClick={event => {
+                event.stopPropagation()
+                setSelected(entry)
+                if (menu?.type === 'entry' && menu.entry.path === entry.path) {
+                  setMenu(null)
+                  return
+                }
+                const rect = event.currentTarget.getBoundingClientRect()
+                const estimatedHeight = folder ? 320 : 440
+                setMenu({ type: 'entry', entry, ...contextMenuLayout(rect.right, rect.bottom + 4, 212, estimatedHeight) })
+              }}
             ><MoreHorizontal size={15} /></button>
-            {menu?.type === 'entry' && menu.entry.path === entry.path && (
-              <div className="popover entry-popover">
-                {folder && <>
-                  <button onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 在此新建笔记</button>
-                  <button onClick={() => prompt({ type: 'create', kind: 'sheet' })}><FileSpreadsheet size={14} /> 在此新建表格</button>
-                  <button onClick={() => prompt({ type: 'create', kind: 'folder' })}><FolderPlus size={14} /> 在此新建文件夹</button>
-                  <hr />
-                </>}
-                {!folder && <button onClick={() => { setMenu(null); open(entry.path) }}><FileText size={14} /> 在左侧打开</button>}
-                {!folder && <button onClick={() => { setMenu(null); openSplit(entry.path) }}><Columns2 size={14} /> 在右侧分屏打开</button>}
-                {!folder && <button onClick={() => { setMenu(null); togglePin(entry.path) }}>
-                  <Star size={14} fill={isPinned ? 'currentColor' : 'none'} style={isPinned ? { color: 'var(--star)' } : undefined} />
-                  {isPinned ? '取消收藏' : '收藏置顶'}
-                </button>}
-                <button onClick={() => prompt({ type: 'rename', entry }, entry.name)}><Pencil size={14} /> 重命名</button>
-                <button onClick={() => { setMenu(null); void run(async () => { await flush(); await api.openSystemEntry(entry.path, true) }, true) }}><FolderOpen size={14} /> 在 Finder 中显示</button>
-                {!folder && <button onClick={() => { setMenu(null); void run(async () => { await flush(); await api.openSystemEntry(entry.path, false) }, true) }}><BookOpen size={14} /> 系统默认应用打开</button>}
-                {entry.kind === 'office' && <button onClick={() => { setMenu(null); void run(() => api.quickLook(entry.path)) }}><Maximize2 size={14} /> 快速查看</button>}
-                <hr />
-                <button className="danger-text" onClick={() => prompt({ type: 'trash', entry })}><Trash2 size={14} /> 移到回收站</button>
-              </div>
-            )}
           </div>
           {folder && openFolder && <div className="tree-children">{tree(entry.children, level + 1)}</div>}
         </div>
@@ -1174,40 +1512,44 @@ export default function App() {
     setModal(null)
     if (status !== 'error') setError('')
   }
-  const statusText = { saved: '已保存', waiting: '待保存', saving: '保存中', error: '保存失败' }[status]
+  const statusText = { saved: '已保存', waiting: '待保存', saving: '保存中…', error: '保存失败' }[status]
   const isCurrentPinned = !!document && pinned.includes(document.path)
   const validPinned = pinned.filter(path => documentSet.has(path))
   const validRecents = recents.filter(item => documentSet.has(item.path))
 
   const paletteCommands: PaletteCommand[] = useMemo(() => [
-    { id: 'quick-note', label: '一键新建未命名笔记 (.txt)', detail: '立即在当前目录创建默认纯文本笔记', shortcut: '⌘⇧N', icon: <Sparkles size={15} />, run: () => create('note', undefined, 'txt') },
+    { id: 'quick-note', label: '一键新建未命名笔记 (.txt)', detail: '立即在当前目录创建默认纯文本笔记', shortcut: shortcut('⌘⇧N'), icon: <Sparkles size={15} />, run: () => create('note', undefined, 'txt') },
     { id: 'quick-md', label: '一键新建 Markdown 笔记 (.md)', detail: '立即在当前目录创建未命名 Markdown', icon: <FileText size={15} />, run: () => create('note', undefined, 'md') },
-    { id: 'new-file', label: '新建笔记（自选格式）', detail: '默认 .txt，可选 Markdown、Excel 与代码', shortcut: '⌘N', icon: <FilePlus2 size={15} />, run: () => prompt({ type: 'create', kind: 'note' }) },
+    { id: 'new-file', label: '新建笔记（自选格式）', detail: '默认 .txt，可选 Markdown、Excel 与代码', shortcut: shortcut('⌘N'), icon: <FilePlus2 size={15} />, run: () => prompt({ type: 'create', kind: 'note' }) },
     { id: 'new-sheet', label: '新建 Excel 表格', detail: '创建 .xlsx 电子表格', icon: <FileSpreadsheet size={15} />, run: () => prompt({ type: 'create', kind: 'sheet' }) },
     { id: 'new-folder', label: '新建文件夹', detail: '在当前目录创建子目录', icon: <FolderPlus size={15} />, run: () => prompt({ type: 'create', kind: 'folder' }) },
-    { id: 'search', label: '全文搜索笔记库', detail: '搜索文件名、正文、表格与 PDF', shortcut: '⌘⇧F', icon: <Search size={15} />, run: () => { setFocusMode(false); setSideVisible(true); requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() }) } },
-    { id: 'focus', label: focusMode ? '退出专注模式' : '进入专注模式', detail: '隐藏界面干扰，沉浸写作', shortcut: '⌘⇧J', icon: focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />, disabled: !document || openKind === 'file', run: () => changeFocusMode(!focusMode) },
-    { id: 'sidebar', label: sideVisible ? '隐藏侧边栏' : '显示侧边栏', shortcut: '⌘⇧L', icon: <PanelLeft size={15} />, run: () => setSideVisible(v => !v) },
+    { id: 'search', label: '全文搜索笔记库', detail: '搜索文件名、正文、表格与 PDF', shortcut: shortcut('⌘⇧F'), icon: <Search size={15} />, run: () => { setFocusMode(false); setSideVisible(true); requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() }) } },
+    { id: 'focus', label: focusMode ? '退出专注模式' : '进入专注模式', detail: '隐藏界面干扰，沉浸写作', shortcut: shortcut('⌘⇧J'), icon: focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />, disabled: !document || openKind === 'file', run: () => changeFocusMode(!focusMode) },
+    { id: 'sidebar', label: sideVisible ? '隐藏侧边栏' : '显示侧边栏', shortcut: shortcut('⌘⇧L'), icon: <PanelLeft size={15} />, run: () => setSideVisible(v => !v) },
     { id: 'pin', label: isCurrentPinned ? '取消收藏当前文件' : '收藏当前文件', icon: <Star size={15} />, disabled: !document, run: () => { if (document) togglePin(document.path) } },
     { id: 'wrap', label: wrap ? '关闭自动换行' : '开启自动换行', icon: <WrapText size={15} />, run: () => setWrap(v => !v) },
-    { id: 'zoom-reset', label: '恢复默认显示比例 (100%)', shortcut: '⌘0', icon: <Maximize2 size={15} />, run: () => { setTextZoom(100); setMediaZoom(100) } },
-    { id: 'theme', label: '切换外观主题', detail: `当前：${themes[theme]} · ${seasons[season]}`, icon: <Palette size={15} />, run: () => prompt({ type: 'theme' }) },
+    { id: 'zoom-reset', label: '恢复默认显示比例 (100%)', shortcut: shortcut('⌘0'), icon: <Maximize2 size={15} />, run: () => { setTextZoom(100); setMediaZoom(100) } },
+    { id: 'theme-toggle', label: theme === 'obsidian' ? '切换为云白主题' : '切换为深空主题', detail: `当前：${themes[theme]}`, icon: theme === 'obsidian' ? <Sun size={15} /> : <Moon size={15} />, run: () => setTheme(current => current === 'obsidian' ? 'cloud' : 'obsidian') },
+    { id: 'theme', label: '外观与季节氛围设置', detail: `当前：${themes[theme]} · ${seasons[season]}`, icon: <Palette size={15} />, run: () => prompt({ type: 'theme' }) },
     { id: 'history', label: '查看当前文件历史版本', icon: <History size={15} />, disabled: !editableOpen, run: () => showHistory() },
-    { id: 'libraries', label: '切换工作区', detail: root ?? undefined, shortcut: '⌘O', icon: <Folders size={15} />, run: () => toggleWorkspaceMenu() },
+    { id: 'libraries', label: '切换工作区', detail: root ?? undefined, shortcut: shortcut('⌘O'), icon: <Folders size={15} />, run: () => toggleWorkspaceMenu() },
+    { id: 'knowledge-bases', label: '配置知识库', detail: '管理多个知识库目录、ID 与 Git 状态', icon: <Database size={15} />, run: () => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) } },
+    { id: 'server-hub', label: '打开服务器工作台', detail: '独立管理全局服务器清单（~/.zloft/servers）与连接测试', icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') } },
+    { id: 'password-book', label: '打开本地密码簿', detail: '独立管理本机服务器账号密码（~/.zloft/password-book.local.json）', icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') } },
     { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
   ], [focusMode, document, openKind, sideVisible, isCurrentPinned, wrap, theme, season, editableOpen, root])
 
   return (
     <div className="app-shell" data-focus-mode={focusMode ? 'on' : undefined} onClick={event => {
-      if (menu && !(event.target as HTMLElement).closest('.popover, .menu-trigger, .tree-row')) setMenu(null)
+      if (menu && !(event.target as HTMLElement).closest('.popover, .menu-trigger, .row-menu')) setMenu(null)
     }}>
       {sideVisible && (
-        <aside className="sidebar" style={{ '--sidebar-width': `${sidebarWidth}px` } as CSSProperties}>
+        <aside ref={sidebarRef} className="sidebar" style={{ '--sidebar-width': `${sidebarWidth}px` } as CSSProperties}>
           <SeasonAmbient season={resolvedSeason} variant="sidebar" />
           <div className="brand">
             <div className="brand-mark"><BookOpen size={16} strokeWidth={2.3} /></div>
-            <span>ZNote</span>
+            <span>ZLoft</span>
             {resolvedSeason !== 'none' && (
               <button
                 type="button"
@@ -1220,7 +1562,7 @@ export default function App() {
                 <span>{seasonMeta[resolvedSeason].short}</span>
               </button>
             )}
-            <button className="icon-button collapse" aria-label="隐藏侧栏" title="隐藏侧栏 ⌘⇧L" onClick={() => setSideVisible(false)}><PanelLeft size={16} /></button>
+            <button className="icon-button collapse" aria-label="隐藏侧栏" title={shortcut('隐藏侧栏  ⌘⇧L')} onClick={() => setSideVisible(false)}><PanelLeft size={16} /></button>
           </div>
           {root && <>
             <div className="workspace-switcher-host">
@@ -1228,15 +1570,16 @@ export default function App() {
                 root={root}
                 open={menu?.type === 'workspace' && menu.anchor === 'sidebar'}
                 busy={busy}
-                onToggle={() => toggleWorkspaceMenu('sidebar')}
+                onToggle={() => toggleWorkspaceMenu()}
               />
-              {menu?.type === 'workspace' && menu.anchor === 'sidebar' && (
+              {menuState.rendered?.type === 'workspace' && menuState.rendered.anchor === 'sidebar' && (
                 <WorkspacePopover
                   anchor="sidebar"
                   root={root}
                   recents={recentLibraries}
                   pinned={pinnedWorkspaces}
                   busy={busy}
+                  closing={menuState.closing}
                   onSelect={path => {
                     if (path === root) setMenu(null)
                     else void pickLibrary(path)
@@ -1251,7 +1594,7 @@ export default function App() {
             </div>
             <div className="search-box">
               <Search size={15} />
-              <input ref={searchInput} aria-label="搜索笔记库" title="搜索笔记库 ⌘⇧F"
+              <input {...NO_AUTOCORRECT} autoComplete="off" ref={searchInput} aria-label="搜索笔记库" title={shortcut('搜索笔记库  ⌘⇧F')}
                 placeholder="搜索文件名或正文…" value={query} onChange={event => updateSearch(event.target.value)}
                 role="combobox" aria-expanded={!!searchQuery} aria-autocomplete="list"
                 aria-controls={searchQuery ? 'library-results' : undefined}
@@ -1270,9 +1613,10 @@ export default function App() {
                   }
                 }} />
               {query ? <button className="icon-button" aria-label="清空搜索" onClick={() => { updateSearch(''); searchInput.current?.focus() }}><X size={13} /></button>
-                : <button className="keycap" title="快速打开与命令面板 ⌘P" onClick={() => prompt({ type: 'quick', initialQuery: '' })}>⌘P</button>}
+                : <button className="keycap" title={shortcut('快速打开与命令面板  ⌘P')} onClick={() => prompt({ type: 'quick', initialQuery: '' })}>{shortcut('⌘P')}</button>}
             </div>
-            <div className="sidebar-tabs">
+            <div className="sidebar-tabs has-sliding-pill" ref={sidebarTabsRef}>
+              <span className="sliding-pill" aria-hidden="true" />
               <button className={sideMode === 'tree' ? 'active' : ''} onClick={() => { updateSearch(''); setSideMode('tree') }}><FolderOpen size={14} /> 文件</button>
               <button className={sideMode === 'outline' ? 'active' : ''} onClick={() => { updateSearch(''); setSideMode('outline') }}>
                 <ListTree size={14} /> 大纲
@@ -1280,19 +1624,23 @@ export default function App() {
               </button>
               <div className="sidebar-add">
                 <div className="create-split">
-                  <button className="icon-button" disabled={busy} aria-label="一键新建笔记" title="一键新建未命名笔记 (.txt) ⌘⇧N" onClick={() => create('note', undefined, 'txt')}><Plus size={16} /></button>
-                  <button className="icon-button menu-trigger" aria-expanded={menu?.type === 'create'} aria-label="更多新建选项" title="更多新建选项" onClick={() => setMenu(menu?.type === 'create' ? null : { type: 'create' })}><ChevronDown size={13} /></button>
+                  <button className="icon-button" disabled={busy} aria-label="一键新建笔记" title={shortcut('一键新建未命名笔记 (.txt)  ⌘⇧N')} onClick={() => create('note', undefined, 'txt')}><Plus size={16} /></button>
+                  <button className="icon-button menu-trigger" aria-expanded={menu?.type === 'create'} aria-label="更多新建选项" title="更多新建选项" onClick={() => setMenu(menu?.type === 'create' ? null : { type: 'create' })}>
+                    <ChevronDown size={13} className="chevron-icon" data-flip={menu?.type === 'create' ? 'true' : undefined} />
+                  </button>
                 </div>
-                {menu?.type === 'create' && <div className="popover new-popover">
-                  <button onClick={() => { setMenu(null); create('note', undefined, 'txt') }}><Sparkles size={14} /> 快速新建文本 (.txt) <kbd>⌘⇧N</kbd></button>
+                {menuState.rendered?.type === 'create' && <div className={`popover new-popover${menuState.closing ? ' is-closing' : ''}`}>
+                  <button onClick={() => { setMenu(null); create('note', undefined, 'txt') }}><Sparkles size={14} /> 快速新建文本 (.txt) <kbd>{shortcut('⌘⇧N')}</kbd></button>
                   <button onClick={() => { setMenu(null); create('note', undefined, 'md') }}><FileText size={14} /> 快速新建 Markdown (.md)</button>
-                  <button onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 新建笔记（选格式）… <kbd>⌘N</kbd></button>
+                  <button onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 新建笔记（选格式）… <kbd>{shortcut('⌘N')}</kbd></button>
                   <button onClick={() => prompt({ type: 'create', kind: 'sheet' })}><FileSpreadsheet size={14} /> 新建表格…</button>
                   <button onClick={() => prompt({ type: 'create', kind: 'folder' })}><FolderPlus size={14} /> 新建文件夹…</button>
                 </div>}
               </div>
             </div>
-            <div className="sidebar-scroll">
+            <div className="sidebar-scroll" onContextMenu={event => {
+              if (!query.trim() && sideMode === 'tree') openRootContextMenu(event)
+            }}>
               {query.trim() ? (
                 <div className="search-results" id="library-results" role="listbox" aria-label="搜索结果" aria-busy={searching}>
                   {hits.map((hit, index) => (
@@ -1305,10 +1653,10 @@ export default function App() {
                   {searching ? <p className="side-empty" role="status">正在搜索正文…</p> : !hits.length && <p className="side-empty">没有匹配的结果</p>}
                 </div>
               ) : sideMode === 'outline' ? (
-                <div className="outline">{headings.length ? headings.map(heading => (
+                <div className="outline motion-view-enter">{headings.length ? headings.map(heading => (
                   <button key={heading.id} className={heading.level === 1 ? 'outline-level-1' : undefined}
                     style={{ paddingLeft: 10 + (heading.level - 1) * 12 }} onClick={() =>
-                      window.document.getElementById(heading.id)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+                      window.document.getElementById(heading.id)?.scrollIntoView({ block: 'start', behavior: scrollBehavior() })
                     }>{heading.text}</button>
                 )) : <p className="side-empty">当前笔记还没有标题。输入 # 即可自动生成文档大纲。</p>}</div>
               ) : <>
@@ -1317,7 +1665,8 @@ export default function App() {
                     <div className="section-heading"><Star size={12} fill="currentColor" /> 已收藏</div>
                     <div className="tree">
                       {validPinned.map(path => (
-                        <div key={path} className={'tree-row' + (document?.path === path ? ' is-open is-selected' : '')} style={{ paddingLeft: 8 }}>
+                        <div key={path} className={'tree-row' + (document?.path === path ? ' is-open is-selected' : '')} style={{ paddingLeft: 8 }}
+                          onContextMenu={event => openEntryContextMenu(event, { path, name: nameOf(path), kind: documentKind(path), children: [] })}>
                           <button className="tree-label" type="button" title={path} onClick={() => open(path)}>
                             <KindIcon kind={documentKind(path)} size={15} />
                             <span>{displayName(path)}</span>
@@ -1330,19 +1679,313 @@ export default function App() {
                     </div>
                   </div>
                 )}
-                <div className={`root-row${drop === '' ? ' is-drop' : ''}`} onDragOver={event => {
-                  if (dragged) { event.preventDefault(); setDrop('') }
-                }} onDragLeave={() => setDrop(null)} onDrop={event => move(event, '')}>
-                  <button className={!selected ? 'root-label current' : 'root-label'} title={root} onClick={() => { setSelected(null); setMenu(null) }}>
-                    <FolderOpen size={15} /> <span>{nameOf(root) || root}</span>
+                <div className={`root-row${kbPanelOpen ? ' is-active-root' : ''}`}>
+                  <button
+                    type="button"
+                    className="root-caret icon-button"
+                    aria-label={libraryTreeOpen ? '折叠知识库' : '展开知识库'}
+                    onClick={() => setLibraryTreeOpen(v => !v)}
+                  >
+                    <ChevronRight size={13} className="chevron-icon" data-open={libraryTreeOpen ? 'true' : undefined} />
+                  </button>
+                  <button
+                    type="button"
+                    className={kbPanelOpen || (!selected && !serverHubTab) ? 'root-label current' : 'root-label'}
+                    title="点击打开知识库配置管理"
+                    onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
+                  >
+                    <BookOpen size={14} />
+                    <span>知识库</span>
+                    {knowledgeBases.filter(kb => !kb.hidden).length > 0 && (
+                      <span
+                        className="root-badge"
+                        title={
+                          knowledgeBases.some(kb => kb.hidden)
+                            ? `显示 ${knowledgeBases.filter(kb => !kb.hidden).length} 个，已隐藏 ${knowledgeBases.filter(kb => kb.hidden).length} 个`
+                            : undefined
+                        }
+                      >
+                        {knowledgeBases.filter(kb => !kb.hidden).length}
+                      </span>
+                    )}
                   </button>
                   <div className="root-actions">
-                    {document && <button className="icon-button" title="定位当前文件" aria-label="定位当前文件" onClick={revealActiveInTree}><Crosshair size={13} /></button>}
-                    {expanded.size > 0 && <button className="icon-button" title="折叠全部文件夹" aria-label="折叠全部文件夹" onClick={() => setExpanded(new Set())}><FolderMinus size={13} /></button>}
-                    <button className="icon-button" title="刷新文件目录" aria-label="刷新文件目录" onClick={() => void run(async () => { await refresh(); showToast('目录已刷新') })}><RefreshCw size={13} /></button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="添加知识库"
+                      aria-label="添加知识库"
+                      onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true); setKbPanelAction('new') }}
+                    >
+                      <Plus size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="知识库配置"
+                      aria-label="知识库配置"
+                      onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
+                    >
+                      <Settings2 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="刷新全部知识库"
+                      aria-label="刷新全部知识库"
+                      onClick={() => {
+                        triggerKbRefreshSpin()
+                        void run(async () => {
+                          setKbEntriesMap({})
+                          await Promise.all([refresh(), refreshKnowledgeBases()])
+                          showToast('知识库目录已刷新')
+                        })
+                      }}
+                    >
+                      <RefreshCw size={13} className={kbRefreshSpin ? 'motion-spin-once' : undefined} />
+                    </button>
                   </div>
                 </div>
-                <div className="tree">{entries.length ? tree(entries) : <p className="side-empty">此文件夹暂无笔记，点右上角 + 开始写作</p>}</div>
+                {libraryTreeOpen && (
+                  <div className="kb-tree-list">
+                    {knowledgeBases.length > 0 && knowledgeBases.every(kb => kb.hidden) ? (
+                      <button
+                        type="button"
+                        className="sh-tree-empty-btn"
+                        onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
+                      >
+                        所有知识库已隐藏，点击配置恢复显示…
+                      </button>
+                    ) : (knowledgeBases.length > 0 ? knowledgeBases.filter(kb => !kb.hidden) : [{
+                      id: nameOf(root) || 'kb',
+                      name: nameOf(root) || '默认知识库',
+                      path: root,
+                      hidden: false,
+                      exists: true,
+                      hasGit: false,
+                      githubInitialized: false,
+                      gitBranch: null,
+                      githubRepo: null,
+                      hasRemoteTracking: false,
+                      statusKind: 'warn' as const,
+                      statusText: '',
+                      isActive: true,
+                    }]).map(kb => {
+                      const isKbExpanded = expandedKbs.has(kb.id)
+                      const isCurrent = kb.path === root
+                      return (
+                        <div key={kb.id} className="kb-node-group">
+                          <div
+                            className={`kb-node-row${isCurrent && drop === '' ? ' is-drop' : ''}${isCurrent && !selected && !serverHubTab && !kbPanelOpen ? ' is-active-kb' : ''}`}
+                            onContextMenu={isCurrent ? openRootContextMenu : event => event.stopPropagation()}
+                            onDragOver={event => {
+                              if (isCurrent && dragged) { event.preventDefault(); setDrop('') }
+                            }}
+                            onDragLeave={event => {
+                              if (isCurrent && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) setDrop(null)
+                            }}
+                            onDrop={event => { if (isCurrent) move(event, '') }}
+                          >
+                            <button
+                              type="button"
+                              className="root-caret icon-button"
+                              aria-label={isKbExpanded ? `折叠 ${kb.name}` : `展开 ${kb.name}`}
+                              onClick={() => void toggleKbNode(kb)}
+                            >
+                              <ChevronRight size={13} className="chevron-icon" data-open={isKbExpanded ? 'true' : undefined} />
+                            </button>
+                            <button
+                              type="button"
+                              className="kb-node-label"
+                              title={`${kb.name}[${kb.id}]  ${kb.path}${kb.statusText ? ` · ${kb.statusText}` : ''}`}
+                              onClick={() => {
+                                if (isCurrent) {
+                                  setSelected(null)
+                                  setMenu(null)
+                                  void toggleKbNode(kb)
+                                } else if (kb.exists) {
+                                  void pickLibrary(kb.path).then(() => {
+                                    setExpandedKbs(prev => new Set([...prev, kb.id]))
+                                  })
+                                }
+                              }}
+                            >
+                              <Database size={14} className="kb-node-icon" />
+                              <span className="kb-node-title">
+                                <strong>{kb.name}</strong>
+                                <span className="kb-node-id">[{kb.id}]</span>
+                              </span>
+                              <span className="kb-node-path">{kb.path}</span>
+                            </button>
+                            {isCurrent && (
+                              <div className="root-actions">
+                                {document && <button className="icon-button" title="定位当前文件" aria-label="定位当前文件" onClick={() => { setLibraryTreeOpen(true); setExpandedKbs(prev => new Set([...prev, kb.id])); revealActiveInTree() }}><Crosshair size={12} /></button>}
+                                {expanded.size > 0 && <button className="icon-button" title="折叠全部文件夹" aria-label="折叠全部文件夹" onClick={() => setExpanded(new Set())}><FolderMinus size={12} /></button>}
+                              </div>
+                            )}
+                          </div>
+                          {isKbExpanded && (
+                            <div className="tree kb-node-children">
+                              {!kb.exists ? (
+                                <p className="kb-node-empty">目录不存在：{kb.path}</p>
+                              ) : isCurrent ? (
+                                entries.length ? tree(entries) : <p className="kb-node-empty">此知识库暂无笔记，点右上角 + 开始写作</p>
+                              ) : kbEntriesMap[kb.path] ? (
+                                kbEntriesMap[kb.path].length ? renderExternalKbTree(kb, kbEntriesMap[kb.path]) : <p className="kb-node-empty">此知识库为空</p>
+                              ) : (
+                                <p className="kb-node-empty">正在读取目录…</p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                <div className="workspace-sibling-group" onContextMenu={event => event.stopPropagation()}>
+                  <div className={`root-row${serverHubTab === 'servers' ? ' is-active-root' : ''}`}>
+                    <button
+                      type="button"
+                      className="root-caret icon-button"
+                      aria-label={serversTreeOpen ? '折叠服务器' : '展开服务器'}
+                      onClick={() => setServersTreeOpen(v => !v)}
+                    >
+                      <ChevronRight size={13} className="chevron-icon" data-open={serversTreeOpen ? 'true' : undefined} />
+                    </button>
+                    <button
+                      type="button"
+                      className={'root-label' + (serverHubTab === 'servers' ? ' current' : '')}
+                      title="打开服务器配置管理面板"
+                      onClick={() => openServerHub('servers')}
+                    >
+                      <Server size={14} />
+                      <span>服务器</span>
+                      {sidebarServers.length > 0 && <span className="root-badge">{sidebarServers.length}</span>}
+                      {(serverIssues.length > 0 || serverLoadError) && (
+                        <span
+                          className="root-badge root-badge-warn"
+                          title={serverLoadError || `发现 ${serverIssues.length} 个格式异常的服务器清单`}
+                        >
+                          !
+                        </span>
+                      )}
+                    </button>
+                    <div className="root-actions">
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title="新增服务器"
+                        aria-label="新增服务器"
+                        onClick={() => openServerHub('servers', { type: 'new' })}
+                      >
+                        <Plus size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title="刷新服务器列表"
+                        aria-label="刷新服务器列表"
+                        onClick={() => {
+                          triggerSrvRefreshSpin()
+                          void refreshServerSidebar().then(ok => {
+                            showToast(ok ? '服务器列表已刷新' : '刷新服务器列表失败，请检查告警提示')
+                          })
+                        }}
+                      >
+                        <RefreshCw size={13} className={srvRefreshSpin ? 'motion-spin-once' : undefined} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {serversTreeOpen && (
+                    <div className="tree sh-tree-children">
+                      {serverLoadError && (
+                        <button
+                          type="button"
+                          className="sh-tree-error-btn"
+                          title={serverLoadError}
+                          onClick={() => void refreshServerSidebar()}
+                        >
+                          <AlertTriangle size={12} />
+                          <span>读取服务器失败（点击重试）</span>
+                        </button>
+                      )}
+                      {sidebarServers.length === 0 && serverIssues.length === 0 && !serverLoadError ? (
+                        <button
+                          type="button"
+                          className="sh-tree-empty-btn"
+                          onClick={() => openServerHub('servers', { type: 'new' })}
+                        >
+                          <Plus size={12} /> 添加第一台服务器…
+                        </button>
+                      ) : (
+                        <>
+                          {sidebarServers.map(item => (
+                            <div
+                              key={item.id}
+                              className={'tree-row sh-tree-row' + (!serverHubTab && !kbPanelOpen && document?.path === item.manifestPath ? ' is-open is-selected' : '')}
+                              style={{ paddingLeft: 20 }}
+                            >
+                              <button
+                                type="button"
+                                className="tree-label"
+                                title={`${item.name} [${item.id}] · ${formatEnvLabel(item.env)} · ${item.username}@${item.host}:${item.port}${!item.hasCredential ? '（本机未配置密码）' : ''}`}
+                                onClick={() => open(item.manifestPath)}
+                              >
+                                <span className={`sh-env-dot is-${envTone(item.env)}`} title={formatEnvLabel(item.env)} />
+                                <span className="sh-tree-name">{item.name}</span>
+                                {!item.hasCredential && <span className="sh-tree-warn" title="本机密码簿未配置密码">!</span>}
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button row-menu"
+                                title="编辑服务器配置"
+                                aria-label={`编辑 ${item.name}`}
+                                onClick={() => openServerHub('servers', { type: 'edit', serverId: item.id })}
+                              >
+                                <Pencil size={12} />
+                              </button>
+                            </div>
+                          ))}
+                          {serverIssues.map(issue => (
+                            <div
+                              key={issue.manifestPath}
+                              className={'tree-row sh-tree-row sh-tree-issue-row' + (!serverHubTab && !kbPanelOpen && document?.path === issue.manifestPath ? ' is-open is-selected' : '')}
+                              style={{ paddingLeft: 20 }}
+                            >
+                              <button
+                                type="button"
+                                className="tree-label"
+                                title={`清单格式异常：${issue.reason}（点击打开修复）`}
+                                onClick={() => open(issue.manifestPath)}
+                              >
+                                <AlertTriangle size={13} className="sh-tree-issue-icon" />
+                                <span className="sh-tree-name">{issue.fileName}</span>
+                                <span className="sh-tree-warn" title={issue.reason}>异常</span>
+                              </button>
+                            </div>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className={`root-row sh-pw-root-row${serverHubTab === 'passwords' ? ' is-active-root' : ''}`}>
+                    <span className="root-caret-spacer" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className={'root-label' + (serverHubTab === 'passwords' ? ' current' : '')}
+                      title="打开独立本地密码簿（~/.zloft/password-book.local.json，与知识库无关）"
+                      onClick={() => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') }}
+                    >
+                      <KeyRound size={14} />
+                      <span>密码簿</span>
+                      {passwordBookCount > 0 && <span className="root-badge">{passwordBookCount}</span>}
+                    </button>
+                    <span className="root-local-tag" title="独立存储于 ~/.zloft/，与知识库解耦">独立</span>
+                  </div>
+                </div>
               </>}
             </div>
           </>}
@@ -1350,23 +1993,18 @@ export default function App() {
             <button className="theme-trigger" type="button" title={`外观：${themes[theme]} · 季节：${seasons[season]}`} aria-haspopup="dialog" aria-label="外观主题"
               onClick={() => prompt({ type: 'theme' })}><Palette size={15} /> {themes[theme]}</button>
             <div className="sidebar-footer-right">
-              {root && <button className="icon-button" onClick={() => prompt({ type: 'quick', initialQuery: '>' })} aria-label="命令面板" title="命令面板 ⌘⇧P"><Terminal size={15} /></button>}
+              {root && <button className="icon-button" onClick={() => prompt({ type: 'quick', initialQuery: '>' })} aria-label="命令面板" title={shortcut('命令面板 ⌘⇧P')}><Terminal size={15} /></button>}
               <button className="icon-button" onClick={() => prompt({ type: 'shortcuts' })} aria-label="快捷键速查" title="快捷键速查"><Keyboard size={15} /></button>
               {root && <button className="icon-button" onClick={showTrash} aria-label="回收站" title="回收站"><Trash2 size={15} /></button>}
             </div>
           </div>
-          <div className="sidebar-resizer" role="separator" tabIndex={0} aria-label="调整侧栏宽度"
+          <div className={`sidebar-resizer${sidebarResizing ? ' is-resizing' : ''}`} role="separator" tabIndex={0} aria-label="调整侧栏宽度"
             aria-orientation="vertical" aria-valuemin={minSidebarWidth} aria-valuemax={maxSidebarWidth} aria-valuenow={sidebarWidth}
-            title="拖动调整侧栏宽度"
-            onPointerDown={event => {
-              if (event.button !== 0) return
-              event.preventDefault()
-              event.currentTarget.setPointerCapture(event.pointerId)
-            }}
-            onPointerMove={event => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-                setSidebarWidth(clampSidebarWidth(event.clientX - event.currentTarget.parentElement!.getBoundingClientRect().left))
-              }
+            title="拖动调整侧栏宽度，双击恢复默认"
+            onPointerDown={startSidebarResize}
+            onDoubleClick={() => {
+              setSidebarWidth(264)
+              sidebarRef.current?.style.setProperty('--sidebar-width', '264px')
             }}
             onKeyDown={event => {
               if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -1378,65 +2016,35 @@ export default function App() {
       )}
       <main className="main-pane">
         <header className="topbar" data-focus-toggle={openKind && openKind !== 'file' ? 'available' : undefined}>
-          {!sideVisible && <button className="icon-button" title="显示侧栏 ⌘⇧L" aria-label="显示侧栏" onClick={() => setSideVisible(true)}><PanelLeft size={17} /></button>}
+          {!sideVisible && <button className="icon-button" title={shortcut('显示侧栏 ⌘⇧L')} aria-label="显示侧栏" onClick={() => setSideVisible(true)}><PanelLeft size={17} /></button>}
           {root && (
             <div className="nav-history" aria-label="浏览历史">
-              <button className="icon-button" title="后退 ⌘[" aria-label="后退" disabled={navIndex <= 0 || busy} onClick={() => navigateHistory(-1)}><ArrowLeft size={15} /></button>
-              <button className="icon-button" title="前进 ⌘]" aria-label="前进" disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || busy} onClick={() => navigateHistory(1)}><ArrowRight size={15} /></button>
-            </div>
-          )}
-          {root && (
-            <div className="breadcrumbs-workspace-host">
-              <button
-                className={'library-picker menu-trigger' + (menu?.type === 'workspace' && menu.anchor === 'topbar' ? ' is-open' : '')}
-                title={`切换工作区 (⌘O) · ${root}`}
-                aria-label="切换工作区"
-                aria-expanded={menu?.type === 'workspace' && menu.anchor === 'topbar'}
-                aria-haspopup="listbox"
-                disabled={busy}
-                onClick={() => toggleWorkspaceMenu('topbar')}
-              >
-                <WorkspaceBadge path={root} size="sm" />
-                <span>{nameOf(root) || root}</span>
-                <ChevronDown size={13} />
-              </button>
-              {menu?.type === 'workspace' && menu.anchor === 'topbar' && (
-                <WorkspacePopover
-                  anchor="topbar"
-                  root={root}
-                  recents={recentLibraries}
-                  pinned={pinnedWorkspaces}
-                  busy={busy}
-                  onSelect={path => {
-                    if (path === root) setMenu(null)
-                    else void pickLibrary(path)
-                  }}
-                  onOpenOther={() => { setMenu(null); void pickLibrary() }}
-                  onTogglePin={togglePinnedWorkspacePath}
-                  onRemove={path => void removeRecentWorkspace(path)}
-                  onReveal={() => void revealCurrentWorkspace()}
-                  onClose={() => setMenu(null)}
-                />
-              )}
+              <button className="icon-button" title={shortcut('后退 ⌘[')} aria-label="后退" disabled={navIndex <= 0 || busy} onClick={() => navigateHistory(-1)}><ArrowLeft size={15} /></button>
+              <button className="icon-button" title={shortcut('前进 ⌘]')} aria-label="前进" disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || busy} onClick={() => navigateHistory(1)}><ArrowRight size={15} /></button>
             </div>
           )}
           <nav className="breadcrumbs" aria-label="当前文件路径">
             {pathParts.map((part, index) => {
               const isLast = index === pathParts.length - 1
               const folderPath = pathParts.slice(0, index + 1).join('/')
+              const isServerRoot = index === 0 && part === '@servers'
               return (
                 <span className={isLast ? 'current-file' : ''} key={index}>
                   <ChevronRight size={13} />
                   {isLast
                     ? <button className="breadcrumb-file" title="点击重命名当前文件" onClick={renameCurrent}>{displayName(part)}<Pencil size={12} /></button>
-                    : <button className="breadcrumb-folder" title={`在侧栏定位 ${folderPath}`} onClick={() => selectBreadcrumbFolder(folderPath)}>{part}</button>}
+                    : isServerRoot
+                      ? <button className="breadcrumb-folder" title="打开服务器工作台" onClick={() => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') }}>服务器</button>
+                      : <button className="breadcrumb-folder" title={`在侧栏定位 ${folderPath}`}
+                          onClick={() => selectBreadcrumbFolder(folderPath)}
+                          onContextMenu={event => openEntryContextMenu(event, { path: folderPath, name: part, kind: 'folder', children: [] })}>{part}</button>}
                 </span>
               )
             })}
           </nav>
           <div className="topbar-right">
             {(editableOpen || openKind === 'office') && <button className="content-zoom"
-              title="显示大小 · ⌘+ 放大 / ⌘− 缩小 / ⌘0 恢复"
+              title={shortcut('显示大小 · ⌘+ 放大 / ⌘− 缩小 / ⌘0 恢复')}
               aria-label={`显示大小 ${textZoom}%，点击恢复默认`} onClick={() => setTextZoom(100)}>{textZoom}%</button>}
             {document && (
               <button
@@ -1455,7 +2063,9 @@ export default function App() {
                 title={isCurrentPinned ? '取消收藏' : '收藏到侧栏顶部'}
                 onClick={() => togglePin(document.path)}
               >
-                <Star size={15} fill={isCurrentPinned ? 'currentColor' : 'none'} />
+                <span key={isCurrentPinned ? 'starred' : 'unstarred'} className={isCurrentPinned ? 'motion-pop' : undefined}>
+                  <Star size={15} fill={isCurrentPinned ? 'currentColor' : 'none'} />
+                </span>
               </button>
             )}
             {editableOpen && <div className="file-actions">
@@ -1481,7 +2091,7 @@ export default function App() {
                   onClick={() => open(tabPath)}
                   onContextMenu={event => {
                     event.preventDefault()
-                    setMenu({ type: 'tab', path: tabPath, x: Math.min(event.clientX, window.innerWidth - 180), y: event.clientY })
+                    setMenu({ type: 'tab', path: tabPath, ...contextMenuLayout(event.clientX, event.clientY, 196, 360) })
                   }}
                   onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(tabPath) } }}
                   onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(tabPath) } }}
@@ -1493,7 +2103,7 @@ export default function App() {
                     type="button"
                     className="tab-close"
                     aria-label={`关闭 ${displayName(tabPath)}`}
-                    title="关闭标签页 ⌘W"
+                    title={shortcut('关闭标签页 ⌘W')}
                     onClick={event => { event.stopPropagation(); closeTab(tabPath) }}
                   >
                     <X size={12} />
@@ -1504,7 +2114,7 @@ export default function App() {
             <button
               type="button"
               className="icon-button tab-add"
-              title="一键新建未命名笔记 (.txt) ⌘⇧N"
+              title={shortcut('一键新建未命名笔记 (.txt) ⌘⇧N')}
               aria-label="新建未命名笔记"
               disabled={busy}
               onClick={() => create('note', undefined, 'txt')}
@@ -1516,7 +2126,7 @@ export default function App() {
 
         {openKind && openKind !== 'file' && <button className="focus-toggle icon-button" type="button"
           aria-label={focusMode ? '退出专注模式' : '进入专注模式'}
-          title={focusMode ? '退出专注模式 Esc / ⌘⇧J' : '进入专注模式 ⌘⇧J'}
+          title={shortcut(focusMode ? '退出专注模式 Esc / ⌘⇧J' : '进入专注模式 ⌘⇧J')}
           onClick={() => changeFocusMode(!focusMode)}>
           {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
         </button>}
@@ -1535,17 +2145,54 @@ export default function App() {
             <h1>选择笔记库文件夹</h1>
             <p>笔记、表格和附件都会以开放的本地文件形式保存在你选定的目录，随时可备份或用其他工具打开。</p>
             <button className="primary" disabled={busy} onClick={() => void pickLibrary()}><FolderOpen size={16} /> 选择文件夹</button>
-            {!desktop && <small>请在 ZNote 桌面应用中打开本地笔记库。</small>}
+            {!desktop && <small>请在 ZLoft 桌面应用中打开本地笔记库。</small>}
           </div>
+        ) : kbPanelOpen ? (
+          <KnowledgeBasePanel
+            initialAction={kbPanelAction}
+            onActionHandled={() => setKbPanelAction(null)}
+            onClose={() => { setKbPanelOpen(false); setKbPanelAction(null) }}
+            onChanged={async () => {
+              setKbEntriesMap({})
+              await refreshKnowledgeBases()
+            }}
+            onActivateKb={async path => {
+              await pickLibrary(path)
+              await refreshKnowledgeBases()
+            }}
+            onToast={showToast}
+          />
+        ) : serverHubTab ? (
+          <ServerHubPanel
+            initialTab={serverHubTab}
+            initialAction={serverHubAction}
+            onActionHandled={() => setServerHubAction(null)}
+            onClose={() => { setServerHubTab(null); setServerHubAction(null) }}
+            onOpenManifest={manifestPath => open(manifestPath)}
+            onLibraryMutated={async () => {
+              await refresh()
+              await refreshServerSidebar()
+              const active = session.current
+              if (active && active.path.startsWith('@servers/') && !active.dirty) {
+                try {
+                  const { doc } = await readSession(active.path)
+                  showDocument(doc)
+                } catch {
+                  // Manifest may have been deleted or renamed; ignore reload error.
+                }
+              }
+            }}
+            onToast={showToast}
+          />
         ) : !document ? (
-          <div className="home-launchpad">
+          <div className="home-launchpad motion-view-enter">
             <SeasonAmbient season={resolvedSeason} variant="hero" />
             <div className="home-inner">
               <div className="home-hero">
                 <div className="home-hero-title">
                   <div className="home-hero-badge"><BookOpen size={22} strokeWidth={2.1} /></div>
                   <div>
-                    <h1>{nameOf(root) || 'ZNote 工作台'}</h1>
+                    <h1>{nameOf(root) || 'ZLoft 工作台'}</h1>
                     <p>共 {documents.length} 个文档 · 随时记录想法、整理表格与知识</p>
                   </div>
                 </div>
@@ -1574,6 +2221,11 @@ export default function App() {
                   <span className="home-action-icon"><Search size={17} /></span>
                   <strong>快速打开</strong>
                   <span>按文件名或命令秒级跳转</span>
+                </button>
+                <button className="home-action-card" onClick={() => setServerHubTab('servers')}>
+                  <span className="home-action-icon"><Server size={17} /></span>
+                  <strong>服务器工作台</strong>
+                  <span>管理 SSH 连接、清单与密码簿</span>
                 </button>
               </div>
 
@@ -1617,17 +2269,22 @@ export default function App() {
               )}
 
               <div className="home-shortcuts">
-                <span><kbd>⌘⇧N</kbd> 一键新建</span>
-                <span><kbd>⌘P</kbd> 快速打开</span>
-                <span><kbd>⌘⇧P</kbd> 命令面板</span>
-                <span><kbd>⌘⇧F</kbd> 全文搜索</span>
-                <span><kbd>⌘⇧J</kbd> 专注模式</span>
+                <span><kbd>{shortcut('⌘⇧N')}</kbd> 一键新建</span>
+                <span><kbd>{shortcut('⌘P')}</kbd> 快速打开</span>
+                <span><kbd>{shortcut('⌘⇧P')}</kbd> 命令面板</span>
+                <span><kbd>{shortcut('⌘⇧F')}</kbd> 全文搜索</span>
+                <span><kbd>{shortcut('⌘⇧J')}</kbd> 专注模式</span>
               </div>
             </div>
           </div>
         ) : (
-          <div className={splitDocument ? 'split-workspace is-split' : 'split-workspace'} ref={splitWorkspace} style={{ '--content-scale': scale } as CSSProperties}>
-            <div className="split-pane" ref={editorHost} style={splitDocument ? { flex: `0 0 ${splitRatio}%`, minWidth: 0 } : undefined}>
+          <div
+            className={splitDocument ? 'split-workspace is-split' : 'split-workspace'}
+            data-resetting={splitResetting ? 'true' : undefined}
+            ref={splitWorkspace}
+            style={{ '--content-scale': scale, '--split-ratio': `${splitRatio}%` } as CSSProperties}
+          >
+            <div className={`split-pane${splitDocument ? ' is-left-split' : ''}`} ref={editorHost}>
               {splitDocument && (
                 <div className="split-header">
                   <div className="split-title" title={document.path}>
@@ -1657,15 +2314,15 @@ export default function App() {
             </div>
             {splitDocument && <>
               <div
-                className="split-resizer"
+                className={`split-resizer${splitResizing ? ' is-resizing' : ''}`}
                 role="separator"
                 aria-orientation="vertical"
                 aria-label="调整分屏宽度"
                 title="拖拽调整宽度，双击恢复均分"
-                onMouseDown={startSplitResize}
-                onDoubleClick={() => setSplitRatio(50)}
+                onPointerDown={startSplitResize}
+                onDoubleClick={resetSplitRatio}
               />
-              <section className="split-pane" aria-label="右侧分屏">
+              <section className="split-pane is-right-split" aria-label="右侧分屏">
                 <div className="split-header">
                   <div className="split-title" title={splitDocument.path}>
                     <KindIcon kind={documentKind(splitDocument.path)} size={14} />
@@ -1685,7 +2342,9 @@ export default function App() {
                     >
                       {rightReadOnly ? '右侧只读' : '右侧可编辑'}
                     </button>
-                    <button className="icon-button" title="交换左右分屏" aria-label="交换左右分屏" onClick={swapSplit}><ArrowLeftRight size={14} /></button>
+                    <button className="icon-button" title="交换左右分屏" aria-label="交换左右分屏" onClick={swapSplit}>
+                      <ArrowLeftRight size={14} className={swapSpin ? 'motion-swap-turn' : undefined} />
+                    </button>
                     <button className="icon-button" title="关闭分屏" aria-label="关闭分屏" onClick={() => closeSplit()}><X size={14} /></button>
                   </div>
                 </div>
@@ -1717,7 +2376,7 @@ export default function App() {
         else if (input.trim()) create(modal.kind, input, newFormat)
         else create(modal.kind, undefined, newFormat)
       }}>
-        <label className="field">名称<input autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} placeholder={modal.kind === 'folder' ? '输入文件夹名称' : `输入${names[modal.kind]}名称（留空则自动命名）`} /></label>
+        <label className="field">名称<input {...NO_AUTOCORRECT} autoComplete="off" autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} placeholder={modal.kind === 'folder' ? '输入文件夹名称' : `输入${names[modal.kind]}名称（留空则自动命名）`} /></label>
         {modal.kind !== 'folder' && <>
           <div className="format-chips" role="group" aria-label="常用格式快捷选择">
             {quickFormats.map(item => (
@@ -1743,13 +2402,48 @@ export default function App() {
         <div className="dialog-actions"><button type="button" className="secondary" onClick={closeModal}>取消</button><button disabled={busy || (modal.kind === 'folder' && !input.trim())} className="primary">创建</button></div>
       </Dialog>}
       {modal?.type === 'rename' && <Dialog title="重命名" onClose={closeModal} error={error} onSubmit={event => rename(event, modal.entry)}>
-        <label className="field">名称<input autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} /></label>
+        <label className="field">名称<input {...NO_AUTOCORRECT} autoComplete="off" autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} /></label>
+        {modal.entry.kind !== 'folder' && <p className="dialog-detail">修改文件后缀可直接转换格式，省略后缀则保留原格式。</p>}
         <div className="dialog-actions"><button type="button" className="secondary" onClick={closeModal}>取消</button><button disabled={busy || !input.trim()} className="primary">保存</button></div>
       </Dialog>}
-      {modal?.type === 'trash' && <Dialog title="移到回收站" onClose={closeModal} error={error}>
-        <p className="dialog-detail">将「{modal.entry.name}」移到回收站，可以随时恢复。</p>
-        <div className="dialog-actions"><button className="secondary" onClick={closeModal}>取消</button><button className="danger" disabled={busy} onClick={() => moveToTrash(modal.entry)}>移到回收站</button></div>
-      </Dialog>}
+      {modal?.type === 'trash' && (() => {
+        const targetEntry = findEntry(entries, modal.entry.path) ?? modal.entry
+        const isFolder = targetEntry.kind === 'folder'
+        const { fileCount, folderCount, sampleFiles } = summarizeFolder(targetEntry)
+        const hasNotes = isFolder && fileCount > 0
+        return (
+          <Dialog title={hasNotes ? '删除非空文件夹' : '移到回收站'} onClose={closeModal} error={error}>
+            {hasNotes ? (
+              <>
+                <div className="dialog-warning" role="alert">
+                  <AlertTriangle size={18} />
+                  <div>
+                    <strong>文件夹「{targetEntry.name}」内包含 {fileCount} 个文件{folderCount > 0 ? `和 ${folderCount} 个子文件夹` : ''}</strong>
+                    <p>删除后，文件夹及其中所有笔记和文件将一并移到回收站（可在回收站恢复）。</p>
+                    {sampleFiles.length > 0 && (
+                      <p className="dialog-warning-samples">包含：{sampleFiles.join('、')}{fileCount > sampleFiles.length ? ` 等共 ${fileCount} 项` : ''}</p>
+                    )}
+                  </div>
+                </div>
+                <label className="dialog-confirm">
+                  <input type="checkbox" checked={trashConfirmed} onChange={event => setTrashConfirmed(event.target.checked)} />
+                  <span>我已确认，将此文件夹及其中 {fileCount} 个文件一并移到回收站</span>
+                </label>
+              </>
+            ) : isFolder && folderCount > 0 ? (
+              <p className="dialog-detail">文件夹「{targetEntry.name}」内包含 {folderCount} 个子文件夹，将一并移到回收站，可以随时恢复。</p>
+            ) : (
+              <p className="dialog-detail">将「{targetEntry.name}」移到回收站，可以随时恢复。</p>
+            )}
+            <div className="dialog-actions">
+              <button className="secondary" onClick={closeModal}>取消</button>
+              <button className="danger" disabled={busy || (hasNotes && !trashConfirmed)} onClick={() => moveToTrash(targetEntry)}>
+                {hasNotes ? '确认移到回收站' : '移到回收站'}
+              </button>
+            </div>
+          </Dialog>
+        )
+      })()}
       {modal?.type === 'quick' && (
         <CommandPalette
           initialQuery={modal.initialQuery}
@@ -1793,6 +2487,7 @@ export default function App() {
             const { path, version } = session.current
             await api.restoreHistory(path, item.id, version)
             await load(path, false)
+            if (path.startsWith('@servers/')) await refreshServerSidebar()
             setModal(null)
             showToast('已恢复选定历史版本')
           }, true)}>恢复版本</button>
@@ -1807,18 +2502,92 @@ export default function App() {
         }, true)}>重新打开</button></div>
       </Dialog>}
 
-      {menu?.type === 'tab' && (() => {
-        const idx = openTabs.indexOf(menu.path)
+      {menuState.rendered?.type === 'entry' && (() => {
+        const activeMenu = menuState.rendered
+        const entry = findEntry(entries, activeMenu.entry.path) ?? activeMenu.entry
+        const folder = entry.kind === 'folder'
+        const isPinned = !folder && pinned.includes(entry.path)
+        const targetParent = folder ? entry.path : parentOf(entry.path)
+        return (
+          <div
+            className={`popover context-popover${menuState.closing ? ' is-closing' : ''}`}
+            role="menu"
+            aria-label={`${entry.name}的操作`}
+            style={{ left: activeMenu.x, top: activeMenu.y, '--popover-origin': activeMenu.origin } as CSSProperties}
+          >
+            {!folder && <>
+              <button role="menuitem" onClick={() => { setMenu(null); open(entry.path) }}><FileText size={14} /> 在左侧打开</button>
+              <button role="menuitem" onClick={() => { setMenu(null); openSplit(entry.path) }}><Columns2 size={14} /> 在右侧分屏打开</button>
+              <button role="menuitem" onClick={() => { setMenu(null); togglePin(entry.path) }}>
+                <Star size={14} fill={isPinned ? 'currentColor' : 'none'} style={isPinned ? { color: 'var(--star)' } : undefined} />
+                {isPinned ? '取消收藏' : '收藏置顶'}
+              </button>
+              <hr />
+            </>}
+            <button role="menuitem" onClick={() => { setMenu(null); create('note', undefined, 'txt', targetParent) }}><Sparkles size={14} /> {folder ? '在此快速新建文本' : '同级快速新建文本'}</button>
+            <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> {folder ? '在此新建笔记…' : '同级新建笔记…'}</button>
+            <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'sheet' })}><FileSpreadsheet size={14} /> {folder ? '在此新建表格…' : '同级新建表格…'}</button>
+            <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'folder' })}><FolderPlus size={14} /> {folder ? '在此新建文件夹…' : '同级新建文件夹…'}</button>
+            <hr />
+            <button role="menuitem" onClick={() => prompt({ type: 'rename', entry }, entry.name)}><Pencil size={14} /> 重命名</button>
+            {folder
+              ? <button role="menuitem" onClick={() => copyAbsolutePath(entry.path, true)}><Copy size={14} /> 复制目录绝对路径</button>
+              : <>
+                <button role="menuitem" onClick={() => copyAbsolutePath(entry.path, false)}><Copy size={14} /> 复制绝对路径</button>
+                <button role="menuitem" onClick={() => copyAbsolutePath(entry.path, true)}><Copy size={14} /> 复制所在目录路径</button>
+              </>}
+            <button role="menuitem" onClick={() => { setMenu(null); void run(async () => { await flush(); await api.openSystemEntry(entry.path, true) }, true) }}><FolderOpen size={14} /> 在 {fileManager} 中显示</button>
+            {!folder && <button role="menuitem" onClick={() => { setMenu(null); void run(async () => { await flush(); await api.openSystemEntry(entry.path, false) }, true) }}><BookOpen size={14} /> 系统默认应用打开</button>}
+            {isMac && entry.kind === 'office' && <button role="menuitem" onClick={() => { setMenu(null); void run(() => api.quickLook(entry.path)) }}><Maximize2 size={14} /> 快速查看</button>}
+            <hr />
+            <button role="menuitem" className="danger-text" onClick={() => prompt({ type: 'trash', entry })}><Trash2 size={14} /> 移到回收站</button>
+          </div>
+        )
+      })()}
+
+      {menuState.rendered?.type === 'root' && (
+        <div
+          className={`popover context-popover${menuState.closing ? ' is-closing' : ''}`}
+          role="menu"
+          aria-label="目录操作"
+          style={{ left: menuState.rendered.x, top: menuState.rendered.y, '--popover-origin': menuState.rendered.origin } as CSSProperties}
+        >
+          <button role="menuitem" onClick={() => { setMenu(null); create('note', undefined, 'txt', '') }}><Sparkles size={14} /> 快速新建文本 (.txt)</button>
+          <button role="menuitem" onClick={() => { setMenu(null); create('note', undefined, 'md', '') }}><FileText size={14} /> 快速新建 Markdown (.md)</button>
+          <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 新建笔记（选格式）…</button>
+          <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'sheet' })}><FileSpreadsheet size={14} /> 新建表格…</button>
+          <button role="menuitem" onClick={() => prompt({ type: 'create', kind: 'folder' })}><FolderPlus size={14} /> 新建文件夹…</button>
+          <hr />
+          <button role="menuitem" onClick={() => { setMenu(null); void run(async () => { await refresh(); showToast('目录已刷新') }) }}><RefreshCw size={14} /> 刷新文件目录</button>
+          <button role="menuitem" onClick={() => copyAbsolutePath('', true)}><Copy size={14} /> 复制目录绝对路径</button>
+          <button role="menuitem" onClick={() => { void revealCurrentWorkspace() }}><FolderOpen size={14} /> 在 {fileManager} 中显示</button>
+        </div>
+      )}
+
+      {menuState.rendered?.type === 'tab' && (() => {
+        const activeMenu = menuState.rendered
+        const idx = openTabs.indexOf(activeMenu.path)
         const hasOthers = openTabs.length > 1
         const hasRight = idx >= 0 && idx < openTabs.length - 1
+        const tabEntry = findEntry(entries, activeMenu.path) ?? { path: activeMenu.path, name: nameOf(activeMenu.path), kind: documentKind(activeMenu.path), children: [] }
         return (
-          <div className="popover tab-popover" role="menu" aria-label="标签页操作" style={{ left: menu.x, top: menu.y }}>
-            <button role="menuitem" onClick={() => { setMenu(null); open(menu.path) }}><FileText size={14} /> 在左侧打开</button>
-            <button role="menuitem" onClick={() => { setMenu(null); openSplit(menu.path) }}><Columns2 size={14} /> 在右侧分屏打开</button>
+          <div
+            className={`popover tab-popover${menuState.closing ? ' is-closing' : ''}`}
+            role="menu"
+            aria-label="标签页操作"
+            style={{ left: activeMenu.x, top: activeMenu.y, '--popover-origin': activeMenu.origin } as CSSProperties}
+          >
+            <button role="menuitem" onClick={() => { setMenu(null); open(activeMenu.path) }}><FileText size={14} /> 在左侧打开</button>
+            <button role="menuitem" onClick={() => { setMenu(null); openSplit(activeMenu.path) }}><Columns2 size={14} /> 在右侧分屏打开</button>
             <hr />
-            <button role="menuitem" onClick={() => { setMenu(null); closeTab(menu.path) }}>关闭本标签页</button>
-            <button role="menuitem" disabled={!hasOthers} onClick={() => { setMenu(null); closeOtherTabs(menu.path) }}>关闭其他标签页</button>
-            <button role="menuitem" disabled={!hasRight} onClick={() => { setMenu(null); closeTabsToRight(menu.path) }}>关闭右侧标签页</button>
+            <button role="menuitem" onClick={() => prompt({ type: 'rename', entry: tabEntry }, tabEntry.name)}><Pencil size={14} /> 重命名</button>
+            <button role="menuitem" onClick={() => copyAbsolutePath(activeMenu.path, false)}><Copy size={14} /> 复制绝对路径</button>
+            <button role="menuitem" onClick={() => copyAbsolutePath(activeMenu.path, true)}><Copy size={14} /> 复制所在目录路径</button>
+            <button role="menuitem" className="danger-text" onClick={() => prompt({ type: 'trash', entry: tabEntry })}><Trash2 size={14} /> 移到回收站</button>
+            <hr />
+            <button role="menuitem" onClick={() => { setMenu(null); closeTab(activeMenu.path) }}>关闭本标签页</button>
+            <button role="menuitem" disabled={!hasOthers} onClick={() => { setMenu(null); closeOtherTabs(activeMenu.path) }}>关闭其他标签页</button>
+            <button role="menuitem" disabled={!hasRight} onClick={() => { setMenu(null); closeTabsToRight(activeMenu.path) }}>关闭右侧标签页</button>
             <hr />
             <button role="menuitem" onClick={() => { setMenu(null); closeAllTabs() }}>关闭全部标签页</button>
           </div>
@@ -1828,7 +2597,7 @@ export default function App() {
       {toasts.length > 0 && (
         <div className="toast-container" role="status" aria-live="polite">
           {toasts.map(item => (
-            <div className="toast" key={item.id}>
+            <div className={`toast${item.closing ? ' is-closing' : ''}`} key={item.id}>
               <span>{item.message}</span>
               {item.actionLabel && item.onAction && (
                 <button type="button" className="toast-action" onClick={() => { dismissToast(item.id); item.onAction?.() }}>

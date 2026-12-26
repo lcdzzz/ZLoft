@@ -1,3 +1,4 @@
+import { shortcut } from './platform'
 import { Dialog } from './ui'
 
 const groups = [
@@ -11,7 +12,7 @@ const groups = [
       ['关闭当前标签页', '⌘W'],
       ['后退 / 前进', '⌘[ / ⌘]'],
       ['显示 / 隐藏侧栏', '⌘⇧L'],
-      ['进入 / 退出专注模式', '⌘⇧J'],
+      ['进入 / 退出专注模式', '⌘⇧J / Esc'],
     ],
   },
   {
@@ -22,15 +23,16 @@ const groups = [
       ['立即保存', '⌘S'],
       ['文内查找 / 替换', '⌘F / ⌘R'],
       ['放大 / 缩小内容', '⌘+ / ⌘−'],
-      ['恢复默认缩放', '⌘0'],
+      ['恢复默认缩放（非 Markdown）', '⌘0'],
     ],
   },
   {
     title: 'Markdown 编辑',
     items: [
       ['可视 / 源码切换', '⌘/'],
-      ['一至六级标题', '⌘1 – ⌘6'],
+      ['正文段落 / 一至六级标题', '⌘0 – ⌘6'],
       ['加粗 / 斜体 / 下划线', '⌘B / ⌘I / ⌘U'],
+      ['高亮文字', '⌘⇧H'],
       ['插入链接', '⌘K'],
       ['插入表格', '⌘⌥T'],
       ['代码块 / 引用', '⌘⌥C / ⌘⌥Q'],
@@ -49,7 +51,7 @@ export default function ShortcutsDialog({ onClose }: { onClose: () => void }) {
             {group.items.map(([label, keys]) => (
               <div className="shortcut-row" key={label}>
                 <span>{label}</span>
-                <kbd>{keys}</kbd>
+                <kbd>{shortcut(keys)}</kbd>
               </div>
             ))}
           </section>

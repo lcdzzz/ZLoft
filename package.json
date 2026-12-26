@@ -1,14 +1,15 @@
 {
-  "name": "znote",
-  "version": "0.1.0",
+  "name": "zloft",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "desktop": "node scripts/desktop.mjs dev",
-    "desktop:build": "node scripts/desktop.mjs build",
+    "desktop:build": "node scripts/stage-mcp-resource.mjs && node scripts/desktop.mjs build",
+    "desktop:build:win": "node scripts/stage-mcp-resource.mjs && node scripts/desktop.mjs build --target x86_64-pc-windows-msvc --bundles nsis",
     "test": "node --test scripts/*.test.mjs",
-    "desktop:test": "node scripts/desktop.mjs test",
+    "desktop:test": "npm --prefix mcp/ssh-server run build && node scripts/desktop.mjs test",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
@@ -38,6 +39,7 @@
     "lowlight": "^3.3.0",
     "lucide-react": "^0.577.0",
     "marked": "^17.0.6",
+    "mermaid": "^13.0.0",
     "papaparse": "5.7.1",
     "pdfjs-dist": "^6.5.438",
     "react": "^19",

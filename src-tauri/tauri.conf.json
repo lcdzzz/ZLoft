@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ZNote",
-  "version": "0.1.0",
-  "identifier": "com.znote.desktop",
+  "productName": "ZLoft",
+  "version": "0.2.0",
+  "identifier": "com.zloft.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ZNote",
+        "title": "ZLoft",
         "hiddenTitle": true,
         "width": 1200,
         "height": 800,
@@ -29,8 +29,9 @@
   },
   "bundle": {
     "active": true,
+    "resources": ["resources/mcp-ssh-server"],
     "targets": ["app", "dmg"],
     "category": "Productivity",
-    "icon": ["icons/icon.png", "icons/icon.icns"]
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"]
   }
 }

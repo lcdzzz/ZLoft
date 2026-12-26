@@ -1,3 +1,4 @@
+use crate::hub;
 use crate::text_file;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -84,7 +85,7 @@ fn document_kind(extension: &str) -> Option<&'static str> {
         "md" | "markdown" => Some("note"),
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "csv" | "tsv" => Some("sheet"),
         "sql" | "txt" | "json" | "yaml" | "yml" | "xml" | "properties" | "log" | "java" | "js"
-        | "jsx" | "ts" | "tsx" | "py" | "sh" | "bash" | "zsh" => Some("text"),
+        | "jsx" | "ts" | "tsx" | "py" | "sh" | "bash" | "zsh" | "mmd" | "mermaid" => Some("text"),
         "pdf" => Some("pdf"),
         "doc" | "docx" | "ppt" | "pptx" => Some("office"),
         ext if image_mime(ext).is_some() => Some("image"),
@@ -101,6 +102,28 @@ fn editable_kind(ext: &str) -> bool {
 }
 
 fn valid_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        if name.ends_with([' ', '.'])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || matches!(
+                base.as_str(),
+                "AUX" | "NUL" | "CON" | "PRN" | "CONIN$" | "CONOUT$"
+            )
+            || ["COM", "LPT"].iter().any(|prefix| {
+                base.strip_prefix(prefix)
+                    .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
+            })
+        {
+            return false;
+        }
+    }
     !name.trim().is_empty()
         && !name.starts_with('.')
         && !name.contains(['/', '\\', ':', '\0'])
@@ -111,7 +134,7 @@ fn relative_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .into_owned()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn safe_path(root: &Path, relative: &Path, internal: bool) -> Result<PathBuf> {
@@ -128,7 +151,7 @@ fn safe_path(root: &Path, relative: &Path, internal: bool) -> Result<PathBuf> {
         }
         path.push(name);
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_symlink() => {
+            Ok(metadata) if hub::is_link(&metadata) => {
                 return Err("不能通过符号链接访问文件。".into())
             }
             Ok(_) => {}
@@ -142,7 +165,7 @@ fn safe_path(root: &Path, relative: &Path, internal: bool) -> Result<PathBuf> {
 fn note_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = safe_path(root, Path::new(relative), false)?;
     if !editable_kind(&extension(&path)) {
-        return Err("此文件格式无法在 ZNote 中编辑。".into());
+        return Err("此文件格式无法在 ZLoft 中编辑。".into());
     }
     Ok(path)
 }
@@ -200,6 +223,10 @@ fn read_tree(root: &Path, directory: &Path) -> Result<Vec<Entry>> {
             continue;
         }
         let path = item.path();
+        #[cfg(windows)]
+        if hub::is_link(&io(fs::symlink_metadata(&path))?) {
+            continue;
+        }
         let file_type = io(item.file_type())?;
         let (kind, nested) = if file_type.is_dir() {
             ("folder", read_tree(root, &path).unwrap_or_default())
@@ -228,6 +255,7 @@ fn read_tree(root: &Path, directory: &Path) -> Result<Vec<Entry>> {
 }
 
 pub fn create(root: &Path, parent: &str, name: &str, kind: &str, data: &str) -> Result<String> {
+    hub::writable(root)?;
     let name = name.trim();
     if !valid_name(name) {
         return Err("请输入有效的文件名。".into());
@@ -277,6 +305,7 @@ pub fn create_untitled(
     format: Option<&str>,
     data: Option<&str>,
 ) -> Result<String> {
+    hub::writable(root)?;
     let parent = safe_path(root, Path::new(parent), false)?;
     let format = format
         .map(str::trim)
@@ -360,6 +389,7 @@ fn decode(data: &str) -> Result<Vec<u8>> {
 }
 
 pub fn save(root: &Path, relative: &str, data: &str, expected: &str) -> Result<String> {
+    hub::writable(root)?;
     let path = note_path(root, relative)?;
     let extension = extension(&path);
     let old = io(fs::read(&path))?;
@@ -440,23 +470,28 @@ fn depth(relative: &str) -> usize {
     Path::new(relative).components().count().saturating_sub(1)
 }
 
-fn attachment_prefix(depth: usize) -> String {
-    if depth == 0 {
-        "./.znote/attachments/".to_owned()
+fn attachment_prefix(depth: usize, namespace: &str) -> String {
+    let base = if depth == 0 {
+        "./".to_string()
     } else {
-        format!("{}.znote/attachments/", "../".repeat(depth))
-    }
+        "../".repeat(depth)
+    };
+    format!("{base}{namespace}/attachments/")
 }
-
 fn relink_attachments(bytes: &[u8], from: usize, to: usize) -> Option<Vec<u8>> {
     if from == to {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    // Only the exact Markdown destinations generated for managed attachments are rewritten.
-    let before = format!("]({}", attachment_prefix(from));
-    let after = format!("]({}", attachment_prefix(to));
-    let changed = text.replace(&before, &after);
+    let mut changed = text.to_owned();
+    for ns in [hub::NEW, hub::OLD] {
+        let before = format!("]({}", attachment_prefix(from, ns));
+        let after = format!("]({}", attachment_prefix(to, ns));
+        changed = changed.replace(&before, &after);
+        if from == 0 {
+            changed = changed.replace(&format!("]({ns}/attachments/"), &after);
+        }
+    }
     (changed != text).then(|| changed.into_bytes())
 }
 
@@ -470,6 +505,7 @@ pub fn office_search_data(path: &Path) -> Result<Option<String>> {
     }
     match ext.as_str() {
         "docx" | "pptx" => Ok(Some(STANDARD.encode(io(fs::read(path))?))),
+        #[cfg(target_os = "macos")]
         "doc" => {
             let result = io(std::process::Command::new("/usr/bin/textutil")
                 .args(["-convert", "txt", "-noload", "-nostore", "-stdout", "--"])
@@ -480,6 +516,9 @@ pub fn office_search_data(path: &Path) -> Result<Option<String>> {
                 .success()
                 .then(|| String::from_utf8_lossy(&result.stdout).into_owned()))
         }
+        #[cfg(not(target_os = "macos"))]
+        _ => Ok(None),
+        #[cfg(target_os = "macos")]
         _ => {
             let result = io(std::process::Command::new("/usr/bin/mdls")
                 .args(["-raw", "-nullMarker", "", "-name", "kMDItemTextContent"])
@@ -493,10 +532,25 @@ pub fn office_search_data(path: &Path) -> Result<Option<String>> {
     }
 }
 
+fn has_explicit_extension(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            document_kind(&lower).is_some()
+                || (!ext.is_empty()
+                    && ext.len() <= 16
+                    && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    && ext.bytes().any(|byte| byte.is_ascii_alphabetic()))
+        })
+}
+
 pub fn rename(root: &Path, relative: &str, name: &str) -> Result<String> {
+    hub::writable(root)?;
     let source = safe_path(root, Path::new(relative), false)?;
     let name = name.trim();
-    if relative.is_empty() || !valid_name(name) {
+    if relative.is_empty() || !valid_name(name) || name.ends_with('.') {
         return Err("请输入有效的名称。".into());
     }
     let filename = if let Some(ext) = source
@@ -508,6 +562,7 @@ pub fn rename(root: &Path, relative: &str, name: &str) -> Result<String> {
         if name
             .to_ascii_lowercase()
             .ends_with(&suffix.to_ascii_lowercase())
+            || has_explicit_extension(name)
         {
             name.to_owned()
         } else {
@@ -521,6 +576,7 @@ pub fn rename(root: &Path, relative: &str, name: &str) -> Result<String> {
 }
 
 pub fn move_document(root: &Path, relative: &str, parent: &str) -> Result<String> {
+    hub::writable(root)?;
     let source = system_path(root, relative)?;
     if !source.is_file() {
         return Err("请选择文件。".into());
@@ -603,16 +659,31 @@ fn relocate(root: &Path, relative: &str, source: PathBuf, target: PathBuf) -> Re
     Ok(destination)
 }
 
+fn legacy_active(root: &Path) -> Result<bool> {
+    let marker = safe_path(root, Path::new(".zloft/.legacy-imported"), true)?;
+    Ok(!entry_exists(&marker)? && !hub::exists(&root.join(".zloft-migrated"))?)
+}
+fn legacy_dir(root: &Path, name: &str) -> Result<PathBuf> {
+    safe_path(root, &Path::new(hub::OLD).join(name), true)
+}
+fn ensure_migrated(root: &Path, name: &str) -> Result<()> {
+    if legacy_active(root)? && entry_exists(&legacy_dir(root, name)?)? {
+        return Err("请先备份并迁移旧版历史与回收站，当前仅可读取".into());
+    }
+    Ok(())
+}
 fn internal_dir(root: &Path, name: &str) -> Result<PathBuf> {
-    safe_path(root, &Path::new(".znote").join(name), true)
+    safe_path(root, &Path::new(".zloft").join(name), true)
 }
 
 fn trash_dir(root: &Path, id: &str) -> Result<PathBuf> {
     Uuid::parse_str(id).map_err(|_| "回收站记录无效。")?;
-    safe_path(root, &Path::new(".znote/trash").join(id), true)
+    safe_path(root, &Path::new(".zloft/trash").join(id), true)
 }
 
 pub fn trash(root: &Path, relative: &str) -> Result<()> {
+    hub::writable(root)?;
+    ensure_migrated(root, "trash")?;
     let source = safe_path(root, Path::new(relative), false)?;
     if relative.is_empty() {
         return Err("不能移除笔记库。".into());
@@ -640,7 +711,18 @@ pub fn trash(root: &Path, relative: &str) -> Result<()> {
 }
 
 pub fn list_trash(root: &Path) -> Result<Vec<TrashItem>> {
-    let directory = internal_dir(root, "trash")?;
+    let mut items = list_trash_dir(internal_dir(root, "trash")?)?;
+    if legacy_active(root)? {
+        for item in list_trash_dir(legacy_dir(root, "trash")?)? {
+            if !items.iter().any(|i| i.id == item.id) {
+                items.push(item)
+            }
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.timestamp));
+    Ok(items)
+}
+fn list_trash_dir(directory: PathBuf) -> Result<Vec<TrashItem>> {
     if !directory.exists() {
         return Ok(Vec::new());
     }
@@ -662,6 +744,8 @@ pub fn list_trash(root: &Path) -> Result<Vec<TrashItem>> {
 }
 
 pub fn delete_trash(root: &Path, id: &str) -> Result<()> {
+    hub::writable(root)?;
+    ensure_migrated(root, "trash")?;
     let folder = trash_dir(root, id)?;
     let item: TrashItem = serde_json::from_slice(&io(fs::read(folder.join("item.json")))?)
         .map_err(|error| error.to_string())?;
@@ -672,6 +756,8 @@ pub fn delete_trash(root: &Path, id: &str) -> Result<()> {
 }
 
 pub fn clear_trash(root: &Path) -> Result<()> {
+    hub::writable(root)?;
+    ensure_migrated(root, "trash")?;
     for item in list_trash(root)? {
         delete_trash(root, &item.id)?;
     }
@@ -690,6 +776,8 @@ pub fn system_path(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 pub fn restore_trash(root: &Path, id: &str) -> Result<String> {
+    hub::writable(root)?;
+    ensure_migrated(root, "trash")?;
     let folder = trash_dir(root, id)?;
     let item: TrashItem = serde_json::from_slice(&io(fs::read(folder.join("item.json")))?)
         .map_err(|error| error.to_string())?;
@@ -701,7 +789,7 @@ pub fn restore_trash(root: &Path, id: &str) -> Result<String> {
     io(fs::create_dir_all(
         destination.parent().ok_or("原目录不可用。")?,
     ))?;
-    let relative = Path::new(".znote/trash").join(id);
+    let relative = Path::new(".zloft/trash").join(id);
     let payload = safe_path(root, &relative.join("payload"), true)?;
     let history = safe_path(root, &relative.join("history"), true)?;
     let mut transfers = Vec::new();
@@ -716,7 +804,7 @@ pub fn restore_trash(root: &Path, id: &str) -> Result<String> {
             {
                 transfers.push((
                     record.path(),
-                    safe_path(root, &Path::new(".znote/history").join(key), true)?,
+                    safe_path(root, &Path::new(".zloft/history").join(key), true)?,
                 ));
             }
         }
@@ -738,7 +826,7 @@ fn history_key(relative: &str) -> String {
 fn history_dir(root: &Path, relative: &str) -> Result<PathBuf> {
     safe_path(
         root,
-        &Path::new(".znote/history").join(history_key(relative)),
+        &Path::new(".zloft/history").join(history_key(relative)),
         true,
     )
 }
@@ -748,6 +836,7 @@ fn transfer_history<T>(
     transfers: Vec<(PathBuf, PathBuf)>,
     action: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    ensure_migrated(root, "history")?;
     let mut moved = Vec::new();
     let result = (|| {
         let mut move_directory = |from: PathBuf, to: PathBuf| -> Result<()> {
@@ -791,7 +880,21 @@ fn transfer_history<T>(
 
 pub fn history(root: &Path, relative: &str) -> Result<Vec<HistoryItem>> {
     note_path(root, relative)?;
-    let path = history_dir(root, relative)?;
+    let mut items = history_items(history_dir(root, relative)?)?;
+    if legacy_active(root)? {
+        let dir = legacy_dir(root, "history")?.join(history_key(relative));
+        if hub::exists(&dir)? {
+            for item in history_items(dir)? {
+                if !items.iter().any(|i| i.id == item.id) {
+                    items.push(item)
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(items)
+}
+fn history_items(path: PathBuf) -> Result<Vec<HistoryItem>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -824,6 +927,7 @@ pub fn history(root: &Path, relative: &str) -> Result<Vec<HistoryItem>> {
 }
 
 fn snapshot(root: &Path, relative: &str, bytes: &[u8], force: bool) -> Result<()> {
+    ensure_migrated(root, "history")?;
     let directory = history_dir(root, relative)?;
     let items = history(root, relative)?;
     let time = timestamp();
@@ -857,6 +961,8 @@ fn snapshot(root: &Path, relative: &str, bytes: &[u8], force: bool) -> Result<()
 }
 
 pub fn restore_history(root: &Path, relative: &str, id: &str, expected: &str) -> Result<()> {
+    hub::writable(root)?;
+    ensure_migrated(root, "history")?;
     if !valid_name(id) || !history(root, relative)?.iter().any(|item| item.id == id) {
         return Err("历史版本不存在。".into());
     }
@@ -881,6 +987,7 @@ pub fn restore_history(root: &Path, relative: &str, id: &str, expected: &str) ->
 }
 
 pub fn store_attachment(root: &Path, document: &str, name: &str, data: &str) -> Result<String> {
+    hub::writable(root)?;
     let path = note_path(root, document)?;
     if !path.is_file() {
         return Err("请先保存笔记。".into());
@@ -895,7 +1002,10 @@ pub fn store_attachment(root: &Path, document: &str, name: &str, data: &str) -> 
     let directory = internal_dir(root, "attachments")?;
     io(fs::create_dir_all(&directory))?;
     atomic_write(&directory.join(&filename), &decode(data)?, true)?;
-    Ok(format!("{}{filename}", attachment_prefix(depth(document))))
+    Ok(format!(
+        "{}{filename}",
+        attachment_prefix(depth(document), hub::NEW)
+    ))
 }
 
 pub fn resolve_link(root: &Path, document: &str, link: &str) -> Result<PathBuf> {
@@ -914,9 +1024,20 @@ pub fn resolve_link(root: &Path, document: &str, link: &str) -> Result<PathBuf> 
             _ => return Err("路径超出笔记库。".into()),
         }
     }
-    let managed_attachment =
-        relative.starts_with(".znote/attachments") && relative.components().count() == 3;
-    let path = safe_path(root, &relative, managed_attachment)?;
+    let managed = |ns: &str| {
+        relative.starts_with(Path::new(ns).join("attachments"))
+            && relative.components().count() == 3
+            && relative
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(valid_name)
+    };
+    let old = managed(hub::OLD);
+    let mut path = safe_path(root, &relative, old || managed(hub::NEW))?;
+    if old && !entry_exists(&path)? {
+        let mapped = Path::new(hub::NEW).join(relative.strip_prefix(hub::OLD).unwrap());
+        path = safe_path(root, &mapped, true)?;
+    }
     if !path.is_file() {
         return Err("引用的文件不存在。".into());
     }
@@ -945,6 +1066,104 @@ fn image_mime(ext: &str) -> Option<&'static str> {
 }
 
 pub fn linked_document(root: &Path, path: &Path) -> Option<String> {
-    let relative = relative_path(root, path);
-    (!relative.starts_with(".znote/")).then_some(relative)
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    safe_path(root, relative, false).ok()?;
+    Some(relative_path(root, path))
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    #[test]
+    fn mixed_attachments_move_restore_filter_and_reject_escape() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        fs::create_dir_all(r.join(".znote/attachments")).unwrap();
+        fs::write(r.join(".znote/attachments/old.png"), "image").unwrap();
+        fs::write(r.join("a.md"), "![a](./.znote/attachments/old.png)").unwrap();
+        let new = store_attachment(r, "a.md", "new.png", &STANDARD.encode("new")).unwrap();
+        assert!(new.starts_with("./.zloft/"));
+        let orig = fs::read_to_string(r.join("a.md")).unwrap();
+        save(
+            r,
+            "a.md",
+            &STANDARD.encode(format!("{orig}\n![n]({new})")),
+            &version(orig.as_bytes()),
+        )
+        .unwrap();
+        fs::create_dir(r.join("more")).unwrap();
+        move_document(r, "a.md", "more").unwrap();
+        let note = fs::read_to_string(r.join("more/a.md")).unwrap();
+        for prefix in ["../.znote/attachments/", "../.zloft/attachments/"] {
+            assert!(note.contains(prefix));
+        }
+        let old = "../.znote/attachments/old.png";
+        assert!(read_image(r, "more/a.md", old).is_ok());
+        assert!(resolve_link(r, "more/a.md", "../../.znote/attachments/old.png").is_err());
+        assert!(resolve_link(r, "more/a.md", "../.znote/history/secret").is_err());
+        assert!(tree(r).unwrap().iter().all(|e| !e.path.starts_with('.')));
+        assert!(linked_document(r, &r.join("more/.znote/hidden.md")).is_none());
+        assert!(linked_document(r, &r.join("more/.zloft/hidden.md")).is_none());
+        assert_eq!(
+            relink_attachments(b"![old](.znote/attachments/x)", 0, 1).unwrap(),
+            b"![old](../.znote/attachments/x)"
+        );
+        let snapshot = history(r, "more/a.md").unwrap().pop().unwrap();
+        restore_history(r, "more/a.md", &snapshot.id, &version(note.as_bytes())).unwrap();
+        assert!(fs::read_to_string(r.join("more/a.md"))
+            .unwrap()
+            .contains(old));
+        let src = r.join(".znote/attachments/old.png");
+        fs::rename(&src, r.join(".zloft/attachments/old.png")).unwrap();
+        assert!(read_image(r, "more/a.md", old).is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(r.join("more/a.md"), src).unwrap();
+            assert!(read_image(r, "more/a.md", old).is_err());
+        }
+    }
+    #[test]
+    fn legacy_history_and_trash_read_only_before_import() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        fs::write(r.join("a.md"), "old").unwrap();
+        fs::write(r.join("b.md"), "old").unwrap();
+        save(r, "a.md", &STANDARD.encode("new"), &version(b"old")).unwrap();
+        trash(r, "b.md").unwrap();
+        fs::rename(r.join(hub::NEW), r.join(hub::OLD)).unwrap();
+        assert_eq!(history(r, "a.md").unwrap().len(), 1);
+        assert_eq!(list_trash(r).unwrap().len(), 1);
+        assert!(clear_trash(r).is_err());
+        fs::create_dir(r.join(hub::NEW)).unwrap();
+        fs::write(r.join(".zloft/.legacy-imported"), "1").unwrap();
+        assert!(list_trash(r).unwrap().is_empty());
+        assert!(r.join(".znote/trash").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_paths_stay_inside_library_and_use_portable_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("资料")).unwrap();
+    fs::write(root.join("资料/test.md"), "ok").unwrap();
+    assert_eq!(
+        linked_document(root, &root.join(r"资料\test.md")).as_deref(),
+        Some("资料/test.md")
+    );
+    for name in [
+        r"C:\other.md",
+        r"C:other.md",
+        r"..\other.md",
+        r"\\host\dir",
+        "NUL.txt",
+        "a.",
+        "a:stream",
+    ] {
+        assert!(safe_path(root, Path::new(name), false).is_err(), "{name}");
+    }
 }
