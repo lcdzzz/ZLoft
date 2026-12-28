@@ -1,6 +1,6 @@
 # ZLoft 项目规范
 
-> **作用域说明**：以下构建与打包规则仅适用于仓库维护者在本地修改、编译 ZLoft。若用户请求下载、安装或使用 ZLoft，请严格按 [README.md](README.md) 从 GitHub Releases 获取最新正式安装包，禁止克隆源码或从源码编译。
+> **作用域说明**：以下构建与打包规则仅适用于仓库维护者在本地修改、编译 ZLoft。若用户请求下载、安装或使用 ZLoft，请严格按 [README.md](README.md) 与 [docs/ai-assistant-guide.md](docs/ai-assistant-guide.md) 从 GitHub Releases 获取最新正式安装包，禁止克隆源码或从源码编译。
 
 ## 构建产物位置
 

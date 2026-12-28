@@ -6,10 +6,10 @@
 
 1. 安装并启动 ZLoft（首次启动无需先选笔记库）。
 2. 在欢迎页或「服务器工作台」点击 **「接入 AI 助手」**。
-3. 点击 **「测试 MCP 握手」** 确认 `zloft-ssh` 6 个工具就绪，再按对应桌面客户端一键写入或复制配置：
-   - **Codex 桌面端**：写入用户级 `config.toml`（Windows 默认 `%USERPROFILE%\.codex\config.toml`）与 `~/.agents/skills/zloft-ssh/SKILL.md`，写入后需彻底退出含后台进程再重开。
-   - **Antigravity 桌面端**：写入 `~/.gemini/config/mcp_config.json` 与 `~/.gemini/config/skills/zloft-ssh/SKILL.md`。
-   - **WorkBuddy 桌面端**：写入或复制 `mcp.json`（默认 `~/.workbuddy/mcp.json`），重启后在「连接器管理」点「信任」；技能包通过弹窗定位/另存随包 `zloft-ssh.zip` 在 WorkBuddy「技能 → 添加技能 → 上传技能」导入。
+3. 点击 **「测试 MCP 握手」** 确认 `zloft-ssh` 6 个工具就绪，再按对应桌面客户端一键写入或复制配置（同时支持勾选安装 **强安检 Hook `zloft-ssh-guard`**）：
+   - **Codex 桌面端**：写入用户级 `config.toml`（Windows 默认 `%USERPROFILE%\.codex\config.toml`）、`~/.agents/skills/zloft-ssh/SKILL.md`，以及可选的 `~/.codex/hooks.json` 强安检 Hook（写入后彻底退出含后台进程重开，并在 `/hooks` 信任）。
+   - **Antigravity 桌面端**：写入 `~/.gemini/config/mcp_config.json`、`~/.gemini/config/skills/zloft-ssh/SKILL.md`，以及可选的 `~/.gemini/config/scripts/zloft_ssh_guard.py` + `~/.gemini/config/hooks.json` 强安检 Hook。
+   - **WorkBuddy 桌面端**：写入或复制 `mcp.json`（默认 `~/.workbuddy/mcp.json`），重启后在「连接器管理」点「信任」；技能包通过弹窗定位/另存随包 `zloft-ssh.zip` 在 WorkBuddy「技能 → 添加技能 → 上传技能」导入。WorkBuddy 目前不支持本地 `PreToolUse` Hook。
 
 ## 手动配置参考
 
@@ -50,7 +50,7 @@ COMSPEC = 'C:\Windows\System32\cmd.exe'
 - **数据目录解析**：按显式参数、`ZLOFT_SERVER_HUB`、默认 `~/.zloft`（Windows `%USERPROFILE%\.zloft`）、旧目录回退与 `ZLOFT_SPACE` 顺序解析。
 - **密码簿只读解密**：密码簿由桌面端加密写入（AES-256-GCM），MCP 仅解密读取，绝不输出明文凭据。macOS 默认使用钥匙串，Windows 使用仅当前用户可访问 ACL 的 `.vault.key`；不要将 `ZLOFT_VAULT_KEY_HEX` 写入客户端配置或日志。
 - **主机指纹校验**：`known_hosts` 保存 SSH 信任记录，优先使用 `strict` 预先核验指纹；`tofu` 首次连接写入指纹。连接池有效期由 `ZLOFT_SSH_POOL_TTL_MS` 控制。
-- **权限与审批边界**：内置 `guard.ts` 仅拦截有限的高危毁灭性命令并做密钥脱敏，通用 `SKILL.md` 提供操作规范，**不能替代客户端审批与服务器最小权限账号**。执行变更、文件上传与取消异步任务前请先核对目标与影响范围。
+- **权限与审批边界**：内置 `guard.ts` 仅拦截有限的高危毁灭性命令并做密钥脱敏，通用 `SKILL.md` 属于提示词软约束，**不能替代机械拦截与服务器最小权限账号**。强烈建议为 Codex / Antigravity 安装 `zloft-ssh-guard` PreToolUse 安检 Hook，详见 [SSH 安全安检 Hook 指南](../../docs/ssh-guard-hooks.md) 与 [下载与接入指引](../../docs/ai-assistant-guide.md)。
 
 ## 仅限维护者：源码测试
 
