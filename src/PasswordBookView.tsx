@@ -198,12 +198,12 @@ export default function PasswordBookView({
               : '当前为旧版 v1 明文存储 · 建议立即升级加密'}
           </strong>
           <small>
-            保存位置：<code>{gitignoreStatus?.passwordBookRel ?? '~/.zloft/password-book.local.json'}</code>
+            保存位置：<code>{gitignoreStatus?.passwordBookRel ?? (isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json')}</code>
             {gitignoreStatus?.hasGitRepo
               ? (gitignoreStatus.protected
-                ? '（已写入 .gitignore 自动忽略，文件权限 0600，绝不输出给 AI 模型）'
+                ? `（已写入 .gitignore 自动忽略，${isWindows ? 'Windows 专属权限' : '文件权限 0600'}，绝不输出给 AI 模型）`
                 : '（检测到 Git 仓库，保存时将自动写入 .gitignore 保护规则）')
-              : '（独立于知识库目录，文件权限 0600，绝不输出给 AI 模型）'}
+              : `（独立于知识库目录，${isWindows ? 'Windows 专属权限' : '文件权限 0600'}，绝不输出给 AI 模型）`}
           </small>
         </span>
         {!vaultEncrypted && (

@@ -1383,47 +1383,221 @@ pub fn clear_known_host(root: &Path, id: &str) -> Result<usize> {
     Ok(removed)
 }
 
-fn find_node_binary() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedNode {
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub semver: Option<(u32, u32, u32)>,
+}
+
+pub const MIN_NODE_SEMVER: (u32, u32, u32) = (22, 15, 0);
+
+pub fn parse_node_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_disallowed_node_path(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return true;
     }
     #[cfg(windows)]
     {
-        return ["ProgramFiles", "LOCALAPPDATA"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|base| PathBuf::from(base).join("nodejs/node.exe"))
-            .find(|p| p.is_file());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "exe" {
+            return true;
+        }
+    }
+    let norm = crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp_roots = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+    ];
+    for tmp in temp_roots {
+        let resolved = crate::platform::canonicalize(&tmp).unwrap_or(tmp);
+        if norm.starts_with(&resolved) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn probe_node_version(path: &Path) -> Option<(String, (u32, u32, u32))> {
+    if is_disallowed_node_path(path) {
+        return None;
+    }
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    let mut child = cmd
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                let semver = parse_node_version(&text)?;
+                return Some((text, semver));
+            }
+            Ok(None) => {
+                if start.elapsed() >= std::time::Duration::from_secs(2) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn collect_node_candidates(custom_override: Option<&Path>) -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = custom_override {
+        raw.push(custom.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                raw.push(PathBuf::from(base).join("nodejs").join("node.exe"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local_path = PathBuf::from(local);
+            raw.push(local_path.join("Programs").join("nodejs").join("node.exe"));
+            raw.push(local_path.join("nodejs").join("node.exe"));
+        }
+        if let Some(nvm_symlink) = std::env::var_os("NVM_SYMLINK") {
+            raw.push(PathBuf::from(nvm_symlink).join("node.exe"));
+        }
     }
     #[cfg(not(windows))]
     {
-        let home = hub::home().ok();
-        let mut candidates = vec![
-            PathBuf::from("/opt/homebrew/bin/node"),
-            PathBuf::from("/usr/local/bin/node"),
-            PathBuf::from("/usr/bin/node"),
-        ];
-        if let Some(ref home_dir) = home {
-            candidates.push(home_dir.join(".volta/bin/node"));
-            candidates.push(home_dir.join(".asdf/shims/node"));
+        raw.push(PathBuf::from("/opt/homebrew/bin/node"));
+        raw.push(PathBuf::from("/usr/local/bin/node"));
+        raw.push(PathBuf::from("/usr/bin/node"));
+        if let Ok(home_dir) = hub::home() {
+            raw.push(home_dir.join(".volta/bin/node"));
+            raw.push(home_dir.join(".asdf/shims/node"));
             let nvm_dir = home_dir.join(".nvm/versions/node");
             if let Ok(entries) = fs::read_dir(nvm_dir) {
-                let mut versions: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|v| v.path().join("bin/node")))
-                    .filter(|p| p.is_file())
+                let mut versions: Vec<((u32, u32, u32), PathBuf)> = entries
+                    .filter_map(|e| {
+                        let entry = e.ok()?;
+                        let ver = parse_node_version(&entry.file_name().to_string_lossy())?;
+                        let bin = entry.path().join("bin/node");
+                        bin.is_file().then_some((ver, bin))
+                    })
                     .collect();
-                versions.sort();
-                versions.reverse();
-                candidates.extend(versions);
+                versions.sort_by(|a, b| b.0.cmp(&a.0));
+                raw.extend(versions.into_iter().map(|(_, p)| p));
             }
         }
-        candidates.into_iter().find(|p| p.is_file())
     }
+    if let Ok(path_var) = std::env::var("PATH") {
+        let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            raw.push(dir.join(bin_name));
+        }
+    }
+
+    let mut deduped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for candidate in raw {
+        if is_disallowed_node_path(&candidate) {
+            continue;
+        }
+        let key = crate::platform::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        let norm_key = if cfg!(windows) {
+            key.to_string_lossy().to_ascii_lowercase()
+        } else {
+            key.to_string_lossy().into_owned()
+        };
+        if seen.insert(norm_key) {
+            deduped.push(key);
+        }
+    }
+    deduped
+}
+
+pub fn detect_best_node(custom_override: Option<&Path>) -> Option<DetectedNode> {
+    let candidates = collect_node_candidates(custom_override);
+    let mut best_below: Option<DetectedNode> = None;
+    for path in candidates.into_iter().take(12) {
+        let Some((version, semver)) = probe_node_version(&path) else {
+            continue;
+        };
+        let detected = DetectedNode {
+            path,
+            version: Some(version),
+            semver: Some(semver),
+        };
+        if semver >= MIN_NODE_SEMVER {
+            return Some(detected);
+        }
+        if best_below
+            .as_ref()
+            .and_then(|b| b.semver)
+            .is_none_or(|prev| semver > prev)
+        {
+            best_below = Some(detected);
+        }
+    }
+    best_below
+}
+
+pub fn find_node_binary() -> Option<PathBuf> {
+    detect_best_node(None).map(|n| n.path)
+}
+
+pub fn find_bundled_mcp_entry(resources: &Path) -> Option<PathBuf> {
+    let p = resources
+        .join("resources")
+        .join("mcp-ssh-server")
+        .join("dist")
+        .join("index.js");
+    p.is_file().then_some(p)
+}
+
+pub fn find_bundled_skill_paths(resources: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let base = resources
+        .join("resources")
+        .join("mcp-ssh-server")
+        .join("skills");
+    let md = base.join("zloft-ssh").join("SKILL.md");
+    let zip = base.join("zloft-ssh.zip");
+    (md.is_file().then_some(md), zip.is_file().then_some(zip))
 }
 
 pub fn find_mcp_probe_script(resources: Option<&Path>) -> Option<PathBuf> {
@@ -1432,25 +1606,20 @@ pub fn find_mcp_probe_script(resources: Option<&Path>) -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     if let Some(base) = resources {
-        let p = base
-            .join("resources")
-            .join("mcp-ssh-server")
-            .join("dist")
-            .join("index.js");
-        if p.is_file() {
+        if let Some(p) = find_bundled_mcp_entry(base) {
             return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(6) {
-            let p = ancestor.join("mcp/ssh-server/dist/index.js");
-            if p.is_file() {
-                return Some(p);
-            }
         }
     }
     #[cfg(debug_assertions)]
     {
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().take(6) {
+                let p = ancestor.join("mcp/ssh-server/dist/index.js");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .join("mcp/ssh-server/dist/index.js");
@@ -1468,9 +1637,9 @@ pub fn test_server_connection(
 ) -> Result<ConnectionTestResult> {
     let valid_id = validate_id(id, "服务器 ID")?;
     let node = find_node_binary()
-        .ok_or_else(|| "未找到本机 Node.js 运行时，请确认已安装 Node.js 22.15+。".to_owned())?;
+        .ok_or_else(|| "未找到本机 Node.js 运行时，请先安装 Node.js 22.15+ 后重启应用。".to_owned())?;
     let script = find_mcp_probe_script(Some(resources)).ok_or_else(|| {
-        "未找到 SSH 探测模块 (mcp/ssh-server/dist/index.js)，请先执行构建。".to_owned()
+        "未找到安装包内置的 SSH MCP 组件，请重新安装最新版 ZLoft。".to_owned()
     })?;
 
     let mut probe = Command::new(node);

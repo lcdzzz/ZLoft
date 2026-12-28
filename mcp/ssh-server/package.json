@@ -1,6 +1,6 @@
 {
   "name": "zloft-ssh-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Lightweight stdio SSH/SFTP MCP Server backed by ZLoft workspace manifests and local password book",

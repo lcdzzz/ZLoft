@@ -6,19 +6,39 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
+import JSZip from 'jszip'
 import { startMockSshServer, generateTestHostKeyPair } from '../mcp/ssh-server/test/mock.mjs'
 import { encryptBookPayload } from '../mcp/ssh-server/test/fixture.mjs'
 
+const rootPkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'))
+const expectedVersion = rootPkg.version
+const sourceSkill = fs
+  .readFileSync(path.resolve('agent-assets/skills/zloft-ssh/SKILL.md'), 'utf8')
+  .replace(/\r\n/g, '\n')
+
 const tmp = path.resolve('.tooling/tmp')
 fs.mkdirSync(tmp, { recursive: true })
-const box = fs.mkdtempSync(path.join(tmp, 'isolate-'))
+const box = fs.mkdtempSync(path.join(tmp, 'isolate-验证 空间-'))
 const windows = process.platform === 'win32'
-const bundle = path.join(box, windows ? 'Windows App' : 'ZLoft.app')
+const bundle = path.join(box, windows ? 'Windows 应用' : 'ZLoft.app')
 const env = {
-  ...(windows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: box, APPDATA: box, LOCALAPPDATA: box, TEMP: box, TMP: box } : {}),
+  ...(windows
+    ? {
+        SystemRoot: process.env.SystemRoot,
+        ComSpec: process.env.ComSpec,
+        USERPROFILE: box,
+        APPDATA: box,
+        LOCALAPPDATA: box,
+        TEMP: box,
+        TMP: box,
+      }
+    : {}),
   HOME: box,
   TMPDIR: box,
-  PATH: [path.dirname(process.execPath), ...(windows ? [path.join(process.env.SystemRoot, 'System32')] : ['/usr/bin', '/bin'])].join(path.delimiter),
+  PATH: [
+    path.dirname(process.execPath),
+    ...(windows ? [path.join(process.env.SystemRoot, 'System32')] : ['/usr/bin', '/bin']),
+  ].join(path.delimiter),
   NODE_NO_WARNINGS: '1',
 }
 const opts = { cwd: box, env, encoding: 'utf8', timeout: 20000 }
@@ -43,6 +63,7 @@ try {
       run('/usr/libexec/PlistBuddy', '-c', 'Print :' + key, path.join(bundle, 'Contents/Info.plist'))
     assert.equal(plist('CFBundleName'), 'ZLoft')
     assert.equal(plist('CFBundleIdentifier'), 'com.zloft.desktop')
+    assert.equal(plist('CFBundleShortVersionString'), expectedVersion)
     binary = path.join(bundle, 'Contents/MacOS', plist('CFBundleExecutable'))
     resources = path.join(bundle, 'Contents/Resources')
   }
@@ -50,9 +71,23 @@ try {
   const entry = path.normalize(run(binary, '--resource-probe'))
   assert.equal(entry, path.join(resources, 'resources/mcp-ssh-server/dist/index.js'))
   const pkg = path.dirname(path.dirname(entry))
+  const bundledPkg = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'))
+  assert.equal(bundledPkg.version, expectedVersion)
   for (const dep of ['@modelcontextprotocol/sdk', 'js-yaml', 'ssh2'])
     assert(fs.existsSync(path.join(pkg, 'node_modules', dep, 'package.json')))
-  console.log(binary, entry)
+
+  // Verify bundled universal skill Markdown and deterministic ZIP inside the same resource tree.
+  const bundledSkillMd = path.join(pkg, 'skills/zloft-ssh/SKILL.md')
+  const bundledSkillZip = path.join(pkg, 'skills/zloft-ssh.zip')
+  assert(fs.existsSync(bundledSkillMd), 'Missing bundled SKILL.md')
+  assert(fs.existsSync(bundledSkillZip), 'Missing bundled zloft-ssh.zip')
+  assert.equal(fs.readFileSync(bundledSkillMd, 'utf8').replace(/\r\n/g, '\n'), sourceSkill)
+  const zip = await JSZip.loadAsync(fs.readFileSync(bundledSkillZip))
+  const zipEntries = Object.keys(zip.files).filter((name) => !zip.files[name].dir)
+  assert.deepEqual(zipEntries, ['zloft-ssh/SKILL.md'])
+  assert.equal((await zip.file('zloft-ssh/SKILL.md').async('string')).replace(/\r\n/g, '\n'), sourceSkill)
+
+  console.log(binary, entry, 'skill+zip verified')
   // Reject accidental imports from the checkout even though the sandbox lives below it.
   const guard = path.join(box, 'imports.mjs')
   fs.writeFileSync(
@@ -98,7 +133,7 @@ try {
     1,
   )
   assert.equal(init.serverInfo.name, 'zloft-ssh')
-  assert.equal(init.serverInfo.version, '0.2.0')
+  assert.equal(init.serverInfo.version, expectedVersion)
   send('notifications/initialized', {})
   const names = (await request('tools/list', {}, 2)).tools.map((t) => t.name).sort()
   assert.deepEqual(names, ['host_exec', 'host_inspect', 'host_job', 'host_list', 'host_read', 'host_transfer'])

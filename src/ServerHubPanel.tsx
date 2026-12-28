@@ -2,6 +2,7 @@ import { isWindows } from './platform'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Bot,
   Check,
   CheckCircle2,
   Copy,
@@ -43,6 +44,7 @@ interface Props {
   onActionHandled?: () => void
   onClose: () => void
   onOpenManifest: (manifestPath: string) => void
+  onOpenAgentSetup?: () => void
   onLibraryMutated: () => Promise<void>
   onToast: (message: string) => void
 }
@@ -53,6 +55,7 @@ export default function ServerHubPanel({
   onActionHandled,
   onClose,
   onOpenManifest,
+  onOpenAgentSetup,
   onLibraryMutated,
   onToast,
 }: Props) {
@@ -244,10 +247,25 @@ export default function ServerHubPanel({
           <div className="sh-header-icon"><Server size={18} /></div>
           <div>
             <h1>服务器工作台</h1>
-            <p>独立于所有知识库 · 清单存入 <code>~/.zloft/servers/*.md</code>，凭据经 AES-256-GCM 加密存入本机 <code>~/.zloft/password-book.local.json</code></p>
+            <p>
+              独立于所有知识库 · 清单存入{' '}
+              <code>{isWindows ? '%USERPROFILE%\\.zloft\\servers\\*.md' : '~/.zloft/servers/*.md'}</code>
+              ，凭据经 AES-256-GCM 加密存入本机{' '}
+              <code>{isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json'}</code>
+            </p>
           </div>
         </div>
         <div className="sh-header-right">
+          {onOpenAgentSetup && (
+            <button
+              type="button"
+              className="secondary sh-btn-sm"
+              title="一键配置 Codex / Antigravity / WorkBuddy 桌面端 SSH MCP 与通用技能"
+              onClick={onOpenAgentSetup}
+            >
+              <Bot size={14} /> 接入 AI 助手
+            </button>
+          )}
           <div className="sh-tabs has-sliding-pill" ref={tabsRef} role="tablist">
             <span className="sliding-pill" aria-hidden="true" />
             <button
@@ -417,13 +435,20 @@ export default function ServerHubPanel({
                   {servers.length === 0
                     ? (issues.length > 0
                       ? '请先点击上方告警中的「打开排查」修复 YAML 头部或通过历史版本恢复，修复后服务器会自动重新出现。'
-                      : '新增后会自动在 servers/ 目录生成一机一档清单笔记，Antigravity 与 Codex 可直接通过轻量 SSH MCP 读取并连接。')
+                      : '新增后会自动在 servers/ 目录生成一机一档清单笔记，支持一键接入 Codex、Antigravity 与 WorkBuddy 桌面端。')
                     : '调整环境筛选或搜索词试试。'}
                 </p>
                 {servers.length === 0 && issues.length === 0 && (
-                  <button type="button" className="primary" onClick={() => setEditing('new')}>
-                    <Plus size={15} /> 新增第一台服务器
-                  </button>
+                  <div className="sh-empty-actions">
+                    <button type="button" className="primary" onClick={() => setEditing('new')}>
+                      <Plus size={15} /> 新增第一台服务器
+                    </button>
+                    {onOpenAgentSetup && (
+                      <button type="button" className="secondary" onClick={onOpenAgentSetup}>
+                        <Bot size={15} /> 先接入 AI 助手
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             ) : (

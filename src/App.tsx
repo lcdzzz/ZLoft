@@ -1,9 +1,9 @@
-import { shortcut, fileManager, isMac } from './platform'
+import { shortcut, fileManager, isMac, isWindows } from './platform'
 import { preference } from './preferences'
 import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, ChevronDown, ChevronRight, CircleCheck, Clock, Columns2, Copy, Crosshair, Database,
+  AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Bot, ChevronDown, ChevronRight, CircleCheck, Clock, Columns2, Copy, Crosshair, Database,
   FileCode2, FilePlus2, FileSpreadsheet, FileText, FolderMinus, FolderOpen, FolderPlus, Folders,
   History, KeyRound, Keyboard, ListTree, Maximize2, Minimize2, Moon, MoreHorizontal, Palette, PanelLeft, Pencil, Plus,
   RefreshCw, Search, Server, Settings2, Sparkles, Star, Sun, Terminal, Trash2, WrapText, X,
@@ -27,6 +27,7 @@ import { SeasonAmbient, SeasonIcon } from './SeasonDecor'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
 import ShortcutsDialog from './ShortcutsDialog'
 import ServerHubPanel, { type ServerHubTab } from './ServerHubPanel'
+import AgentSetupDialog from './AgentSetupDialog'
 import KnowledgeBasePanel from './KnowledgeBasePanel'
 import {
   envTone,
@@ -180,6 +181,7 @@ export default function App() {
   const [serversTreeOpen, setServersTreeOpen] = useState(true)
   const [serverHubTab, setServerHubTab] = useState<ServerHubTab | null>(null)
   const [serverHubAction, setServerHubAction] = useState<{ type: 'new' } | { type: 'edit'; serverId: string } | null>(null)
+  const [agentSetupOpen, setAgentSetupOpen] = useState(false)
   const [kbPanelOpen, setKbPanelOpen] = useState(false)
   const [kbPanelAction, setKbPanelAction] = useState<'new' | null>(null)
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseInfo[]>([])
@@ -1534,8 +1536,9 @@ export default function App() {
     { id: 'history', label: '查看当前文件历史版本', icon: <History size={15} />, disabled: !editableOpen, run: () => showHistory() },
     { id: 'libraries', label: '切换工作区', detail: root ?? undefined, shortcut: shortcut('⌘O'), icon: <Folders size={15} />, run: () => toggleWorkspaceMenu() },
     { id: 'knowledge-bases', label: '配置知识库', detail: '管理多个知识库目录、ID 与 Git 状态', icon: <Database size={15} />, run: () => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) } },
-    { id: 'server-hub', label: '打开服务器工作台', detail: '独立管理全局服务器清单（~/.zloft/servers）与连接测试', icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') } },
-    { id: 'password-book', label: '打开本地密码簿', detail: '独立管理本机服务器账号密码（~/.zloft/password-book.local.json）', icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') } },
+    { id: 'server-hub', label: '打开服务器工作台', detail: `独立管理全局服务器清单（${isWindows ? '%USERPROFILE%\\.zloft\\servers' : '~/.zloft/servers'}）与连接测试`, icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') } },
+    { id: 'password-book', label: '打开本地密码簿', detail: `独立管理本机服务器账号密码（${isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json'}）`, icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') } },
+    { id: 'agent-setup', label: '接入 AI 助手（Codex / Antigravity / WorkBuddy）', detail: '自检 Node.js 与内置 SSH MCP，一键安全写入桌面端配置与通用技能', icon: <Bot size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setAgentSetupOpen(true) } },
     { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
   ], [focusMode, document, openKind, sideVisible, isCurrentPinned, wrap, theme, season, editableOpen, root])
@@ -2139,13 +2142,44 @@ export default function App() {
           {status !== 'error' && <button className="icon-button" onClick={() => setError('')} aria-label="关闭提示"><X size={15} /></button>}
         </div>}
 
-        {initializing ? <div className="center-state">正在打开笔记库…</div> : !root ? (
+        {initializing ? <div className="center-state">正在打开笔记库…</div> : serverHubTab ? (
+          <ServerHubPanel
+            initialTab={serverHubTab}
+            initialAction={serverHubAction}
+            onActionHandled={() => setServerHubAction(null)}
+            onClose={() => { setServerHubTab(null); setServerHubAction(null) }}
+            onOpenManifest={manifestPath => open(manifestPath)}
+            onOpenAgentSetup={() => setAgentSetupOpen(true)}
+            onLibraryMutated={async () => {
+              await refresh()
+              await refreshServerSidebar()
+              const active = session.current
+              if (active && active.path.startsWith('@servers/') && !active.dirty) {
+                try {
+                  const { doc } = await readSession(active.path)
+                  showDocument(doc)
+                } catch {
+                  // Manifest may have been deleted or renamed; ignore reload error.
+                }
+              }
+            }}
+            onToast={showToast}
+          />
+        ) : !root ? (
           <div className="center-state">
             <div className="empty-icon"><FolderOpen size={30} strokeWidth={1.7} /></div>
-            <h1>选择笔记库文件夹</h1>
-            <p>笔记、表格和附件都会以开放的本地文件形式保存在你选定的目录，随时可备份或用其他工具打开。</p>
-            <button className="primary" disabled={busy} onClick={() => void pickLibrary()}><FolderOpen size={16} /> 选择文件夹</button>
-            {!desktop && <small>请在 ZLoft 桌面应用中打开本地笔记库。</small>}
+            <h1>欢迎使用 ZLoft</h1>
+            <p>选择一个本地文件夹作为笔记库，或直接打开服务器工作台并一键接入 Codex / Antigravity / WorkBuddy 桌面端。</p>
+            <div className="welcome-actions">
+              <button className="primary" disabled={busy} onClick={() => void pickLibrary()}><FolderOpen size={16} /> 选择笔记库文件夹</button>
+              {desktop && (
+                <>
+                  <button className="secondary" onClick={() => setAgentSetupOpen(true)}><Bot size={16} /> 接入 AI 助手</button>
+                  <button className="secondary" onClick={() => setServerHubTab('servers')}><Server size={16} /> 服务器工作台</button>
+                </>
+              )}
+            </div>
+            {!desktop && <small>请在 ZLoft 桌面应用中打开本地笔记库或接入 AI 助手。</small>}
           </div>
         ) : kbPanelOpen ? (
           <KnowledgeBasePanel
@@ -2159,28 +2193,6 @@ export default function App() {
             onActivateKb={async path => {
               await pickLibrary(path)
               await refreshKnowledgeBases()
-            }}
-            onToast={showToast}
-          />
-        ) : serverHubTab ? (
-          <ServerHubPanel
-            initialTab={serverHubTab}
-            initialAction={serverHubAction}
-            onActionHandled={() => setServerHubAction(null)}
-            onClose={() => { setServerHubTab(null); setServerHubAction(null) }}
-            onOpenManifest={manifestPath => open(manifestPath)}
-            onLibraryMutated={async () => {
-              await refresh()
-              await refreshServerSidebar()
-              const active = session.current
-              if (active && active.path.startsWith('@servers/') && !active.dirty) {
-                try {
-                  const { doc } = await readSession(active.path)
-                  showDocument(doc)
-                } catch {
-                  // Manifest may have been deleted or renamed; ignore reload error.
-                }
-              }
             }}
             onToast={showToast}
           />
@@ -2227,6 +2239,13 @@ export default function App() {
                   <strong>服务器工作台</strong>
                   <span>管理 SSH 连接、清单与密码簿</span>
                 </button>
+                {desktop && (
+                  <button className="home-action-card" onClick={() => setAgentSetupOpen(true)}>
+                    <span className="home-action-icon"><Bot size={17} /></span>
+                    <strong>接入 AI 助手</strong>
+                    <span>一键配置 Codex / Antigravity / WorkBuddy</span>
+                  </button>
+                )}
               </div>
 
               {validPinned.length > 0 && (
@@ -2593,6 +2612,13 @@ export default function App() {
           </div>
         )
       })()}
+
+      {agentSetupOpen && (
+        <AgentSetupDialog
+          onClose={() => setAgentSetupOpen(false)}
+          onToast={showToast}
+        />
+      )}
 
       {toasts.length > 0 && (
         <div className="toast-container" role="status" aria-live="polite">

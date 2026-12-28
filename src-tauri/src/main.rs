@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_setup;
 mod hub;
 mod knowledge_bases;
 mod library;
@@ -8,6 +9,10 @@ mod server_hub;
 mod text_file;
 mod vault;
 
+use agent_setup::{
+    AgentSetupInspection, AgentSetupState, ApplyAgentSetupInput, ApplyAgentSetupResult,
+    McpProbeResult, WorkbuddyTarget,
+};
 use knowledge_bases::{KnowledgeBaseInfo, KnowledgeBaseInput};
 use library::{Attachment, Document, Entry, HistoryItem, Result, SearchHit, TrashItem};
 use server_hub::{
@@ -578,6 +583,130 @@ fn open_ssh_terminal(id: String) -> Result<()> {
     Err(format!("当前平台不支持此终端入口：{id}"))
 }
 
+#[tauri::command]
+async fn inspect_agent_setup(
+    app: tauri::AppHandle,
+    state: State<'_, AgentSetupState>,
+    workbuddy_target: Option<WorkbuddyTarget>,
+) -> Result<AgentSetupInspection> {
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let custom_node = state
+        .custom_node
+        .lock()
+        .map_err(|_| "节点状态锁异常".to_owned())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_setup::inspect_agent_setup(&resources, custom_node.as_deref(), workbuddy_target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn probe_mcp_server(
+    app: tauri::AppHandle,
+    state: State<'_, AgentSetupState>,
+) -> Result<McpProbeResult> {
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let custom_node = state
+        .custom_node
+        .lock()
+        .map_err(|_| "节点状态锁异常".to_owned())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_setup::probe_mcp_server(&resources, custom_node.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_agent_setup(
+    app: tauri::AppHandle,
+    state: State<'_, AgentSetupState>,
+    input: ApplyAgentSetupInput,
+) -> Result<ApplyAgentSetupResult> {
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let custom_node = state
+        .custom_node
+        .lock()
+        .map_err(|_| "节点状态锁异常".to_owned())?
+        .clone();
+    let _guard = state
+        .write_lock
+        .lock()
+        .map_err(|_| "配置写入正忙，请稍后重试。".to_owned())?;
+    agent_setup::apply_agent_setup(&resources, custom_node.as_deref(), input)
+}
+
+#[tauri::command]
+async fn pick_node_binary(
+    app: tauri::AppHandle,
+    state: State<'_, AgentSetupState>,
+) -> Result<Option<String>> {
+    #[allow(unused_mut)]
+    let mut dialog = app.dialog().file().set_title("选择 Node.js 可执行文件");
+    #[cfg(windows)]
+    {
+        dialog = dialog.add_filter("Node.js (node.exe)", &["exe"]);
+    }
+    let Some(file) = dialog.blocking_pick_file() else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    let verified = tauri::async_runtime::spawn_blocking(move || {
+        let Some((ver, _)) = server_hub::probe_node_version(&path) else {
+            return Err("所选文件不是有效的本地 Node.js 可执行文件（或版本探测超时）。".to_owned());
+        };
+        Ok((path, ver))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let display = verified.0.to_string_lossy().into_owned();
+    *state
+        .custom_node
+        .lock()
+        .map_err(|_| "节点状态锁异常".to_owned())? = Some(verified.0);
+    Ok(Some(display))
+}
+
+#[tauri::command]
+fn open_server_hub_dir() -> Result<String> {
+    let hub_dir = hub::global()?;
+    crate::platform::open(&hub_dir, false, "无法打开服务器数据目录。")?;
+    Ok(hub_dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn reveal_bundled_skill_zip(app: tauri::AppHandle) -> Result<String> {
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let (_, zip) = server_hub::find_bundled_skill_paths(&resources);
+    let zip_path = zip.ok_or_else(|| "未找到随包技能压缩包（zloft-ssh.zip），请重新安装最新版 ZLoft。".to_owned())?;
+    crate::platform::open(&zip_path, true, "无法在文件管理器中定位技能包。")?;
+    Ok(zip_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn save_bundled_skill_zip(app: tauri::AppHandle) -> Result<Option<String>> {
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let (_, zip) = server_hub::find_bundled_skill_paths(&resources);
+    let zip_path = zip.ok_or_else(|| "未找到随包技能压缩包（zloft-ssh.zip），请重新安装最新版 ZLoft。".to_owned())?;
+    let bytes = fs::read(&zip_path).map_err(|e| format!("读取随包技能压缩包失败：{e}"))?;
+    let Some(dest) = app
+        .dialog()
+        .file()
+        .set_title("另存 WorkBuddy 技能包")
+        .set_file_name("zloft-ssh.zip")
+        .add_filter("Skill ZIP", &["zip"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let dest_path = dest.into_path().map_err(|e| e.to_string())?;
+    library::atomic_write(&dest_path, &bytes, false)?;
+    Ok(Some(dest_path.to_string_lossy().into_owned()))
+}
+
 #[cfg(target_os = "macos")]
 fn disable_macos_autocorrect() {
     use objc2_foundation::{NSString, NSUserDefaults};
@@ -702,6 +831,7 @@ fn main() {
                 .map_err(std::io::Error::other)?
                 .unwrap_or(config);
             app.manage(LibraryState::new(config.join("library-path")));
+            app.manage(AgentSetupState::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -758,6 +888,13 @@ fn main() {
             pick_private_key_path,
             test_server_connection,
             open_ssh_terminal,
+            inspect_agent_setup,
+            probe_mcp_server,
+            apply_agent_setup,
+            pick_node_binary,
+            open_server_hub_dir,
+            reveal_bundled_skill_zip,
+            save_bundled_skill_zip,
         ])
         .run(tauri::generate_context!())
         .expect("could not run ZLoft");

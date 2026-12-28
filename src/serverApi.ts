@@ -169,6 +169,136 @@ export const serverApi = {
   pickPrivateKeyPath: () => invoke<string | null>('pick_private_key_path'),
 }
 
+export type AgentClient = 'codex' | 'antigravity' | 'workbuddy'
+export type WorkbuddyTarget = 'workbuddy' | 'workbuddy_ai'
+
+export interface NodeCheckInfo {
+  found: boolean
+  path?: string | null
+  version?: string | null
+  meetsBaseline: boolean
+  customSelected: boolean
+  message: string
+}
+
+export interface McpEntryInfo {
+  found: boolean
+  path?: string | null
+  source: string
+  blocked: boolean
+  warning?: string | null
+}
+
+export interface SkillAssetInfo {
+  found: boolean
+  markdownPath?: string | null
+  zipPath?: string | null
+  content?: string | null
+}
+
+export interface ServerHubCheckInfo {
+  path: string
+  exists: boolean
+  writable: boolean
+  blockedReason?: string | null
+  serverCount: number
+}
+
+export interface EnvPair {
+  key: string
+  value: string
+}
+
+export interface RawMcpFields {
+  serverName: string
+  command: string
+  args: string[]
+  env: EnvPair[]
+}
+
+export interface ClientCandidatePath {
+  id: string
+  label: string
+  path: string
+  exists: boolean
+}
+
+export interface ClientSetupStatus {
+  client: AgentClient
+  displayName: string
+  detected: boolean
+  configPath: string
+  configFormat: string
+  configCandidates: ClientCandidatePath[]
+  selectedCandidate?: string | null
+  configAmbiguous: boolean
+  mcpState: string
+  mcpStateDetail: string
+  mcpDiffFields: string[]
+  canAutoWriteMcp: boolean
+  skillTargetPath: string
+  skillState: string
+  skillStateDetail: string
+  canAutoWriteSkill: boolean
+  skillManualZip: boolean
+  configPreview: string
+  fullNewFilePreview: string
+  rawFields?: RawMcpFields | null
+  snapshotFingerprint: string
+}
+
+export interface AgentSetupInspection {
+  platform: string
+  appVersion: string
+  node: NodeCheckInfo
+  mcpEntry: McpEntryInfo
+  skillAsset: SkillAssetInfo
+  serverHub: ServerHubCheckInfo
+  clients: ClientSetupStatus[]
+}
+
+export interface McpProbeResult {
+  ok: boolean
+  serverName?: string | null
+  serverVersion?: string | null
+  tools: string[]
+  latencyMs: number
+  error?: string | null
+}
+
+export interface ApplyAgentSetupInput {
+  client: AgentClient
+  installMcp: boolean
+  installSkill: boolean
+  workbuddyTarget?: WorkbuddyTarget | null
+  expectedFingerprint: string
+}
+
+export interface ApplyItemResult {
+  status: string
+  path?: string | null
+  backupPath?: string | null
+  message: string
+}
+
+export interface ApplyAgentSetupResult {
+  ok: boolean
+  skill: ApplyItemResult
+  mcp: ApplyItemResult
+  nextSteps: string[]
+}
+
+export const agentSetupApi = {
+  inspect: (workbuddyTarget?: WorkbuddyTarget | null) =>
+    invoke<AgentSetupInspection>('inspect_agent_setup', { workbuddyTarget: workbuddyTarget ?? null }),
+  probeMcp: () => invoke<McpProbeResult>('probe_mcp_server'),
+  apply: (input: ApplyAgentSetupInput) => invoke<ApplyAgentSetupResult>('apply_agent_setup', { input }),
+  pickNodeBinary: () => invoke<string | null>('pick_node_binary'),
+  openServerHubDir: () => invoke<string>('open_server_hub_dir'),
+  revealBundledSkillZip: () => invoke<string>('reveal_bundled_skill_zip'),
+  saveBundledSkillZip: () => invoke<string | null>('save_bundled_skill_zip'),
+}
+
 export const kbApi = {
   list: () => invoke<KnowledgeBaseInfo[]>('list_knowledge_bases'),
   save: (input: KnowledgeBaseInput) => invoke<KnowledgeBaseInfo>('save_knowledge_base', { input }),
