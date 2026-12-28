@@ -294,6 +294,7 @@ fn resolve_mcp_entry(resources: &Path) -> McpEntryInfo {
         let canonical = crate::platform::canonicalize(&bundled).unwrap_or(bundled);
         let path_str = canonical.to_string_lossy().into_owned();
         let mut warning = None;
+        #[allow(unused_mut)]
         let mut blocked = false;
         #[cfg(target_os = "macos")]
         {

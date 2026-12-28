@@ -1444,6 +1444,7 @@ pub fn probe_node_version(path: &Path) -> Option<(String, (u32, u32, u32))> {
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
     let mut child = cmd
         .arg("--version")
+        .env_remove("NODE_OPTIONS")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

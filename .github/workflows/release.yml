@@ -13,7 +13,7 @@ jobs:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
@@ -127,15 +127,21 @@ jobs:
           $release = "src-tauri/target/${{ matrix.target }}/release"
           $installers = @(Get-ChildItem "$release/bundle/nsis" -Filter '*.exe')
           if ($installers.Count -ne 1) { throw "Expected one NSIS installer" }
-          $dest = Join-Path $env:GITHUB_WORKSPACE '.tooling\windows-安装 测试'
-          $process = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "NSIS installation failed" }
+          $dest = Join-Path $env:GITHUB_WORKSPACE '.tooling\windows-install'
+          if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+          $process = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S", "/D=$dest" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS installation failed with exit code $($process.ExitCode)" }
+          $exe = Join-Path $dest 'zloft.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            Write-Host "Listing .tooling:"
+            Get-ChildItem -LiteralPath (Split-Path $dest) -ErrorAction SilentlyContinue | Format-Table Name, FullName
+            throw "Installed executable not found after NSIS silent install: $exe"
+          }
           node scripts/verify-bundle.mjs "$dest"
-          if ($LASTEXITCODE -ne 0) { throw "Windows MCP probe failed" }
+          $probeCode = $LASTEXITCODE
+          if ($probeCode -ne 0) { throw "Windows MCP probe failed with exit code $probeCode" }
 
           # Smoke-test launching the installed Windows GUI binary
-          $exe = Join-Path $dest 'zloft.exe'
-          if (-not (Test-Path -LiteralPath $exe)) { throw "Installed executable not found: $exe" }
           $app = Start-Process -FilePath $exe -PassThru
           try {
             $ready = $false

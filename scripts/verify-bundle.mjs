@@ -157,6 +157,9 @@ try {
   console.log('Rust -> packaged Node --probe', repeat.ok, repeat.hostKeyStatus)
   assert(!fs.existsSync(path.join(box, 'Library/WebKit/com.zloft.desktop')))
   console.log('No WebView. No MCP environment overrides. All runtime modules inside app.')
+} catch (err) {
+  console.log('VERIFY_BUNDLE_FAILED:', err && (err.stack || err.message || String(err)))
+  process.exitCode = 1
 } finally {
   clearTimeout(timeout)
   if (child && !child.killed) child.kill()
@@ -164,5 +167,5 @@ try {
     mock.beginClose()
     await mock.close()
   }
-  fs.rmSync(box, { recursive: true, force: true })
+  fs.rmSync(box, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

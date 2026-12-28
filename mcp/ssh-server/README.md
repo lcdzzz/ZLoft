@@ -1,4 +1,4 @@
-# zloft-ssh 0.3.0
+# zloft-ssh 0.3.1
 
 本地 stdio SSH/SFTP MCP Server。普通用户无需克隆仓库或手动编译——直接下载安装 [ZLoft 正式版](https://github.com/lcdzzz/ZLoft/releases/latest) 后，在应用内打开 **「接入 AI 助手」** 即可自动探测本机 Node.js（需要 22.15+）、执行真实 MCP 握手自检，并安全写入 **Codex 桌面端**、**Antigravity 桌面端** 或 **WorkBuddy 桌面端** 配置与通用技能。
 
