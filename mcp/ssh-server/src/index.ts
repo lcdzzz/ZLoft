@@ -33,7 +33,7 @@ async function runProbeCli(args: string[]): Promise<void> {
 
 async function runMcpServer(): Promise<void> {
   const server = new Server(
-    { name: 'zloft-ssh', version: '0.3.1' },
+    { name: 'zloft-ssh', version: '0.3.2' },
     { capabilities: { tools: {} } },
   )
 

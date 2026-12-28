@@ -18,9 +18,9 @@ const sourceSkill = fs
 
 const tmp = path.resolve('.tooling/tmp')
 fs.mkdirSync(tmp, { recursive: true })
-const box = fs.mkdtempSync(path.join(tmp, 'isolate-验证 空间-'))
+const box = fs.mkdtempSync(path.join(tmp, 'isolate-'))
 const windows = process.platform === 'win32'
-const bundle = path.join(box, windows ? 'Windows 应用' : 'ZLoft.app')
+const bundle = path.join(box, windows ? 'Windows App' : 'ZLoft.app')
 const env = {
   ...(windows
     ? {
@@ -158,7 +158,15 @@ try {
   assert(!fs.existsSync(path.join(box, 'Library/WebKit/com.zloft.desktop')))
   console.log('No WebView. No MCP environment overrides. All runtime modules inside app.')
 } catch (err) {
-  console.log('VERIFY_BUNDLE_FAILED:', err && (err.stack || err.message || String(err)))
+  console.log('VERIFY_BUNDLE_FAILED:', {
+    message: err?.message,
+    code: err?.code,
+    status: err?.status,
+    signal: err?.signal,
+    stdout: err?.stdout?.toString?.(),
+    stderr: err?.stderr?.toString?.(),
+    stack: err?.stack,
+  })
   process.exitCode = 1
 } finally {
   clearTimeout(timeout)

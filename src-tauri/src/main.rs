@@ -757,7 +757,8 @@ fn confirm_legacy_settings(state: State<LibraryState>) -> Result<()> {
     fs::rename(&path, imported).map_err(|e| e.to_string())
 }
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--migration-session") {
+    let first_arg = std::env::args_os().nth(1);
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("--migration-session")) {
         if let Err(e) = server_hub::migration_session() {
             eprintln!("{e}");
             std::process::exit(1)
@@ -765,12 +766,14 @@ fn main() {
         return;
     }
     // Headless diagnostics run before any WebView, preferences or application setup.
-    if std::env::args().nth(1).as_deref() == Some("--resource-probe") {
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("--resource-probe")) {
         let exe = std::env::current_exe().unwrap();
+        let exe = crate::platform::canonicalize(&exe).unwrap_or(exe);
         let resource = exe.parent().unwrap().to_path_buf();
         #[cfg(target_os = "macos")]
         let resource = resource.parent().unwrap().join("Resources");
         let Some(entry) = server_hub::find_mcp_probe_script(Some(&resource)) else {
+            eprintln!("resource_probe_missing: {}", resource.display());
             std::process::exit(2)
         };
         if let (Some(root), Some(id)) = (std::env::args_os().nth(2), std::env::args().nth(3)) {
