@@ -204,6 +204,8 @@ jobs:
           test -f "${RES}/dist/index.js"
           test -f "${RES}/skills/zloft-ssh/SKILL.md"
           test -f "${RES}/skills/zloft-ssh.zip"
+          test -f "${RES}/hooks/zloft-ssh-guard/guard.mjs"
+          test -f "${RES}/hooks/antigravity/zloft_ssh_guard.py"
           node -e "const p=require('./'+process.argv[1]); if (p.version !== process.argv[2]) process.exit(1)" "${RES}/package.json" "${TAG_VERSION}"
 
       - name: Package release archives
