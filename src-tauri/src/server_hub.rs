@@ -472,6 +472,26 @@ fn default_manifest_body(id: &str, name: &str) -> String {
     format!("# {name}（{id}）\n")
 }
 
+fn clean_table_cell(raw: &str) -> String {
+    raw.trim()
+        .replace('`', "")
+        .replace("**", "")
+        .replace("__", "")
+        .trim()
+        .to_owned()
+}
+
+fn is_empty_cell(val: &str) -> bool {
+    let t = val.trim();
+    t.is_empty()
+        || matches!(t, "-" | "—" | "–" | "--" | "无" | "N/A" | "n/a")
+}
+
+fn is_url_like(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("git@")
+}
+
 fn extract_services_summary(body: &str) -> Vec<String> {
     let mut summaries = Vec::new();
     let mut in_table = false;
@@ -490,7 +510,7 @@ fn extract_services_summary(body: &str) -> Vec<String> {
         }
         let cells: Vec<String> = parts[1..parts.len() - 1]
             .iter()
-            .map(|c| c.trim().replace('`', ""))
+            .map(|c| clean_table_cell(c))
             .collect();
         if cells.len() < 2 {
             continue;
@@ -514,7 +534,7 @@ fn extract_services_summary(body: &str) -> Vec<String> {
         }
 
         let service = cells[0].trim();
-        if service.is_empty() || service == "-" || service == "示例服务" {
+        if is_empty_cell(service) || service == "示例服务" {
             continue;
         }
         let jar = cells.get(1).map(|s| s.trim()).unwrap_or("");
@@ -522,14 +542,18 @@ fn extract_services_summary(body: &str) -> Vec<String> {
         let project = cells.get(3).map(|s| s.trim()).unwrap_or("");
 
         let mut parts_out = vec![service.to_owned()];
-        if !project.is_empty() && project != "-" {
-            parts_out.push(format!("-> {project}"));
+        let has_project = !is_empty_cell(project) && !is_url_like(project);
+        let has_port = !is_empty_cell(port) && !is_url_like(port);
+        if has_project && project != service {
+            parts_out.push(format!("· {project}"));
         }
-        if !port.is_empty() && port != "-" {
+        if has_port && (!has_project || !port.eq_ignore_ascii_case(project)) {
             parts_out.push(format!("({port})"));
-        } else if !jar.is_empty() && jar != "-" {
+        } else if !has_project && !is_empty_cell(jar) && !is_url_like(jar) {
             if let Some(base) = Path::new(jar).file_name().and_then(|n| n.to_str()) {
-                parts_out.push(format!("[{base}]"));
+                if !is_empty_cell(base) && base != service {
+                    parts_out.push(format!("[{base}]"));
+                }
             }
         }
         summaries.push(parts_out.join(" "));
@@ -1601,6 +1625,19 @@ pub fn find_bundled_skill_paths(resources: &Path) -> (Option<PathBuf>, Option<Pa
     (md.is_file().then_some(md), zip.is_file().then_some(zip))
 }
 
+pub fn find_bundled_hook_paths(resources: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let base = resources
+        .join("resources")
+        .join("mcp-ssh-server")
+        .join("hooks");
+    let codex_guard = base.join("zloft-ssh-guard").join("guard.mjs");
+    let agy_guard = base.join("antigravity").join("zloft_ssh_guard.py");
+    (
+        codex_guard.is_file().then_some(codex_guard),
+        agy_guard.is_file().then_some(agy_guard),
+    )
+}
+
 pub fn find_mcp_probe_script(resources: Option<&Path>) -> Option<PathBuf> {
     if let Some(s) = hub::setting("SSH_MCP_ENTRY") {
         let p = expand_home_path(&s);
@@ -2030,9 +2067,7 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
-pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
+fn build_ssh_terminal_args(root: &Path, id: &str) -> Result<Vec<String>> {
     let servers = list_servers(root)?;
     let lookup = |name: &str| {
         let s = servers
@@ -2052,9 +2087,9 @@ pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
         Ok(s)
     };
     let server = lookup(id)?;
-    let mut cmd = Command::new(crate::platform::system_tool("OpenSSH/ssh.exe")?);
-    if let Some(id) = &server.jump_host {
-        let jump = lookup(id)?;
+    let mut args = Vec::new();
+    if let Some(jump_id) = &server.jump_host {
+        let jump = lookup(jump_id)?;
         if jump.jump_host.is_some() {
             return Err("系统终端仅支持一级跳板".into());
         }
@@ -2063,23 +2098,60 @@ pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
         } else {
             jump.host.clone()
         };
-        cmd.arg("-J")
-            .arg(format!("{}@{}:{}", jump.username, host, jump.port));
+        args.push("-J".into());
+        args.push(format!("{}@{}:{}", jump.username, host, jump.port));
     }
     if server.auth_type == "key" {
         let key = expand_home_path(server.private_key_path.as_deref().ok_or("缺少私钥路径")?);
         if !key.is_absolute() || !key.is_file() {
             return Err("请选择有效的私钥文件".into());
         }
-        cmd.arg("-i").arg(key);
+        let key_str = key
+            .to_str()
+            .ok_or_else(|| "私钥路径包含无法解析的字符".to_owned())?;
+        args.push("-i".into());
+        args.push(key_str.to_owned());
     }
+    // Never put passwords on the command line.
+    args.push("-p".into());
+    args.push(server.port.to_string());
+    args.push("-l".into());
+    args.push(server.username.clone());
+    args.push(server.host.clone());
+    Ok(args)
+}
+
+#[cfg(target_os = "macos")]
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_terminal_script(script_path: &Path, ssh_args: &[String]) -> Result<String> {
+    let self_path = script_path
+        .to_str()
+        .ok_or_else(|| "临时脚本路径包含非法字符".to_owned())?;
+    let mut cmd_parts = vec!["/usr/bin/ssh".to_owned()];
+    for arg in ssh_args {
+        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+            return Err("SSH 参数包含非法控制字符".into());
+        }
+        cmd_parts.push(posix_single_quote(arg));
+    }
+    Ok(format!(
+        "#!/bin/sh\nrm -f -- {}\nexec {}\n",
+        posix_single_quote(self_path),
+        cmd_parts.join(" ")
+    ))
+}
+
+#[cfg(windows)]
+pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let args = build_ssh_terminal_args(root, id)?;
     // CREATE_NEW_CONSOLE. Never put passwords on the command line.
-    let mut child = cmd
-        .arg("-p")
-        .arg(server.port.to_string())
-        .arg("-l")
-        .arg(&server.username)
-        .arg(&server.host)
+    let mut child = Command::new(crate::platform::system_tool("OpenSSH/ssh.exe")?)
+        .args(&args)
         .creation_flags(0x10)
         .spawn()
         .map_err(|e| format!("无法启动 Windows OpenSSH 客户端，请检查安装。{e}"))?;
@@ -2089,8 +2161,93 @@ pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let args = build_ssh_terminal_args(root, id)?;
+    let script_path = std::env::temp_dir().join(format!(
+        "zloft-ssh-{}.command",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let content = format_macos_terminal_script(&script_path, &args)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&script_path)
+        .map_err(|e| format!("无法创建临时终端启动脚本：{e}"))?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&script_path);
+        return Err(format!("无法写入临时终端启动脚本：{e}"));
+    }
+    drop(file);
+
+    let status = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg("Terminal")
+        .arg(&script_path)
+        .status()
+        .map_err(|e| {
+            let _ = fs::remove_file(&script_path);
+            format!("无法启动 macOS 终端：{e}")
+        })?;
+    if !status.success() {
+        let _ = fs::remove_file(&script_path);
+        return Err("macOS 终端启动失败，请确认 Terminal.app 可正常打开。".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn windows_private_key_yaml_roundtrip() {
     let path = r"C:\new folder\note\.ssh\id_ed25519";
     assert_eq!(unquote_yaml(&yaml_scalar(path)), path);
+}
+
+#[test]
+fn extract_services_summary_strips_markdown_dedupes_and_skips_urls() {
+    let body = r#"
+## 运行服务
+| 服务名 | 路径 | 端口 | 项目 |
+|---|---|---|---|
+| api-gateway | /srv/api | 8080 | api |
+| auth-svc | /srv/auth | dev2 | dev2 |
+| order-svc | /srv/order | **dev** | **dev** |
+| local-ops | — | — | — |
+| web-console | repo | https://git.example.com/frontend/web-console.git | stable |
+"#;
+    let items = extract_services_summary(body);
+    assert_eq!(
+        items,
+        vec![
+            "api-gateway · api (8080)",
+            "auth-svc · dev2",
+            "order-svc · dev",
+            "local-ops",
+            "web-console · stable",
+        ]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_terminal_script_quotes_safely_and_cleans_up() {
+    let script = format_macos_terminal_script(
+        Path::new("/tmp/zloft-ssh-demo.command"),
+        &[
+            "-i".into(),
+            "/Users/o'neil/my keys/id_ed25519".into(),
+            "-p".into(),
+            "2222".into(),
+            "-l".into(),
+            "ubuntu".into(),
+            "10.0.0.1".into(),
+        ],
+    )
+    .unwrap();
+    assert!(script.starts_with("#!/bin/sh\nrm -f -- '/tmp/zloft-ssh-demo.command'\nexec /usr/bin/ssh "));
+    assert!(script.contains(r"'/Users/o'\''neil/my keys/id_ed25519'"));
+    assert!(script.contains("'-p' '2222' '-l' 'ubuntu' '10.0.0.1'"));
 }

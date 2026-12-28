@@ -7,6 +7,8 @@ import JSZip from 'jszip'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const source = resolve(root, 'mcp/ssh-server')
 const skillSource = resolve(root, 'agent-assets/skills/zloft-ssh/SKILL.md')
+const codexHookSource = resolve(root, 'mcp/zloft-ssh-guard')
+const agyHookSource = resolve(root, 'mcp/zloft-ssh-guard/antigravity/zloft_ssh_guard.py')
 const target = resolve(root, 'src-tauri/resources/mcp-ssh-server')
 const tmp = resolve(root, '.tooling/tmp')
 mkdirSync(tmp, { recursive: true })
@@ -68,6 +70,23 @@ if (extracted !== skillRaw) {
   throw new Error('Staged skill ZIP content mismatch')
 }
 
+// Stage bundled PreToolUse security hooks (Codex Node.js + Antigravity Python 3)
+const codexHookFiles = ['guard.mjs', 'confirm.mjs', 'details.mjs', 'local.mjs', 'readonly.mjs', 'trust.mjs', 'install.mjs', 'README.md']
+const stagedCodexHookDir = resolve(stage, 'hooks/zloft-ssh-guard')
+mkdirSync(stagedCodexHookDir, { recursive: true })
+for (const file of codexHookFiles) {
+  const srcFile = resolve(codexHookSource, file)
+  if (!existsSync(srcFile)) throw new Error(`Missing bundled Codex hook file: ${srcFile}`)
+  copyFileSync(srcFile, resolve(stagedCodexHookDir, file))
+}
+if (!existsSync(agyHookSource)) {
+  throw new Error(`Missing bundled Antigravity hook script: ${agyHookSource}`)
+}
+const stagedAgyHookDir = resolve(stage, 'hooks/antigravity')
+mkdirSync(stagedAgyHookDir, { recursive: true })
+const agyRaw = readFileSync(agyHookSource, 'utf8').replace(/\r\n/g, '\n')
+writeFileSync(resolve(stagedAgyHookDir, 'zloft_ssh_guard.py'), agyRaw, { encoding: 'utf8', mode: 0o755 })
+
 mkdirSync(resolve(target, '..'), { recursive: true })
 const previous = stage + '-previous'
 if (existsSync(target)) renameSync(target, previous)
@@ -78,4 +97,4 @@ try {
   throw error
 }
 if (existsSync(previous)) rmSync(previous, { recursive: true })
-console.log('Staged production MCP + Skill assets:', target)
+console.log('Staged production MCP + Skill + Hook assets:', target)

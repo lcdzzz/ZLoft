@@ -1,4 +1,4 @@
-import { isWindows } from './platform'
+import { isMac, isWindows } from './platform'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -36,11 +36,16 @@ import {
   type ServerSummary,
 } from './serverApi'
 
+const MAX_VISIBLE_SERVICES = 3
+
 export type ServerHubTab = 'servers' | 'passwords'
 
 interface Props {
   initialTab?: ServerHubTab
   initialAction?: { type: 'new' } | { type: 'edit'; serverId: string } | null
+  canClose?: boolean
+  onTabChange?: (tab: ServerHubTab) => void
+  onSelectLibrary?: () => void
   onActionHandled?: () => void
   onClose: () => void
   onOpenManifest: (manifestPath: string) => void
@@ -52,6 +57,9 @@ interface Props {
 export default function ServerHubPanel({
   initialTab = 'servers',
   initialAction = null,
+  canClose = true,
+  onTabChange,
+  onSelectLibrary,
   onActionHandled,
   onClose,
   onOpenManifest,
@@ -77,6 +85,7 @@ export default function ServerHubPanel({
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [expandedServices, setExpandedServices] = useState<Record<string, boolean>>({})
   const [refreshSpin, triggerRefreshSpin] = useTransientTrigger(460)
   const showLoading = useDelayedFlag(loading, 150)
   const tabsRef = useRef<HTMLDivElement>(null)
@@ -85,6 +94,11 @@ export default function ServerHubPanel({
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
+
+  const changeTab = useCallback((next: ServerHubTab) => {
+    setTab(next)
+    onTabChange?.(next)
+  }, [onTabChange])
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -117,16 +131,16 @@ export default function ServerHubPanel({
   useEffect(() => {
     if (!initialAction || loading) return
     if (initialAction.type === 'new') {
-      setTab('servers')
+      changeTab('servers')
       setEditing('new')
       onActionHandled?.()
     } else if (initialAction.type === 'edit') {
       const target = servers.find(s => s.id === initialAction.serverId)
-      setTab('servers')
+      changeTab('servers')
       if (target) setEditing(target)
       onActionHandled?.()
     }
-  }, [initialAction, loading, servers, onActionHandled])
+  }, [initialAction, loading, servers, onActionHandled, changeTab])
 
   const filterEnvs = useMemo(() => {
     const set = new Set<string>(envs)
@@ -273,7 +287,7 @@ export default function ServerHubPanel({
               role="tab"
               aria-selected={tab === 'servers'}
               className={tab === 'servers' ? 'is-active' : ''}
-              onClick={() => setTab('servers')}
+              onClick={() => changeTab('servers')}
             >
               <Server size={14} /> 服务器配置 <span className="sh-count">{servers.length}</span>
             </button>
@@ -282,7 +296,7 @@ export default function ServerHubPanel({
               role="tab"
               aria-selected={tab === 'passwords'}
               className={tab === 'passwords' ? 'is-active' : ''}
-              onClick={() => setTab('passwords')}
+              onClick={() => changeTab('passwords')}
             >
               <KeyRound size={14} /> 密码簿 <span className="sh-count">{credentials.length}</span>
             </button>
@@ -296,15 +310,17 @@ export default function ServerHubPanel({
           >
             <RefreshCw size={15} className={refreshSpin ? 'motion-spin-once' : undefined} />
           </button>
-          <button
-            type="button"
-            className="icon-button"
-            title="返回笔记"
-            aria-label="关闭服务器工作台"
-            onClick={onClose}
-          >
-            <X size={16} />
-          </button>
+          {canClose && (
+            <button
+              type="button"
+              className="icon-button"
+              title="返回笔记"
+              aria-label="关闭服务器工作台"
+              onClick={onClose}
+            >
+              <X size={16} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -322,8 +338,8 @@ export default function ServerHubPanel({
             entries={credentials}
             servers={servers}
             gitignoreStatus={gitignoreStatus}
-            onChanged={loadAll}
-            onOpenServerManifest={path => { onClose(); onOpenManifest(path) }}
+            onChanged={async () => { await Promise.all([loadAll(), onLibraryMutated()]) }}
+            onOpenServerManifest={path => onOpenManifest(path)}
             onToast={onToast}
           />
         ) : (
@@ -413,7 +429,7 @@ export default function ServerHubPanel({
                       <button
                         type="button"
                         className="secondary sh-btn-sm"
-                        onClick={() => { onClose(); onOpenManifest(issue.manifestPath) }}
+                        onClick={() => onOpenManifest(issue.manifestPath)}
                       >
                         <FileText size={13} /> 打开排查
                       </button>
@@ -446,6 +462,11 @@ export default function ServerHubPanel({
                     {onOpenAgentSetup && (
                       <button type="button" className="secondary" onClick={onOpenAgentSetup}>
                         <Bot size={15} /> 先接入 AI 助手
+                      </button>
+                    )}
+                    {onSelectLibrary && (
+                      <button type="button" className="secondary" onClick={onSelectLibrary}>
+                        选择笔记库文件夹
                       </button>
                     )}
                   </div>
@@ -552,13 +573,28 @@ export default function ServerHubPanel({
                         </div>
                       )}
 
-                      {server.servicesSummary.length > 0 && (
-                        <div className="sh-services">
-                          {server.servicesSummary.map((svc, idx) => (
-                            <span key={idx} className="sh-svc-chip">{svc}</span>
-                          ))}
-                        </div>
-                      )}
+                      {server.servicesSummary.length > 0 && (() => {
+                        const isExpanded = Boolean(expandedServices[server.id])
+                        const total = server.servicesSummary.length
+                        const visible = isExpanded ? server.servicesSummary : server.servicesSummary.slice(0, MAX_VISIBLE_SERVICES)
+                        const hiddenCount = total - visible.length
+                        return (
+                          <div className="sh-services">
+                            {visible.map((svc, idx) => (
+                              <span key={idx} className="sh-svc-chip" title={svc}>{svc}</span>
+                            ))}
+                            {total > MAX_VISIBLE_SERVICES && (
+                              <button
+                                type="button"
+                                className="sh-svc-toggle"
+                                onClick={() => setExpandedServices(prev => ({ ...prev, [server.id]: !isExpanded }))}
+                              >
+                                {isExpanded ? '收起' : `+${hiddenCount} 项`}
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })()}
 
                       {testRes && (
                         <div className={`sh-test-result ${testRes.ok ? 'is-ok' : 'is-fail'}`}>
@@ -582,17 +618,22 @@ export default function ServerHubPanel({
                       )}
 
                       <footer className="sh-card-foot">
-                        {isWindows && <button type="button" className="secondary sh-btn-sm"
-                          title="使用系统 OpenSSH 和系统 known_hosts，密码需在终端输入"
-                          onClick={() => void serverApi.openTerminal(server.id).catch(err => setError(explain(err)))}>
-                          <Terminal size={13} /> 终端
-                        </button>}
+                        {(isWindows || isMac) && (
+                          <button
+                            type="button"
+                            className="secondary sh-btn-sm"
+                            title="使用系统 OpenSSH 打开终端连接（使用系统 known_hosts，密码需在终端输入）"
+                            onClick={() => void serverApi.openTerminal(server.id).catch(err => setError(explain(err)))}
+                          >
+                            <Terminal size={13} /> 终端
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="secondary sh-btn-sm"
-                          onClick={() => { onClose(); onOpenManifest(server.manifestPath) }}
+                          onClick={() => onOpenManifest(server.manifestPath)}
                         >
-                          <FileText size={13} /> 打开清单笔记
+                          <FileText size={13} /> 清单笔记
                         </button>
                         <button
                           type="button"

@@ -16,6 +16,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 use uuid::Uuid;
 
 const SERVER_KEY: &str = "zloft-ssh";
+const HOOK_KEY: &str = "zloft-ssh-guard";
+const CODEX_HOOK_MATCHER: &str = r"(?i)^(?:mcp__(?:zloft|znote)[_-]ssh__.*|(?:mcp__.+__)?(?:Bash|shell|shell_command|exec_command|run_command|powershell|cmd|apply_patch|Read|Write|Edit|MultiEdit|read_file|read_text_file|read_multiple_files|write_file|edit_file|move_file|delete_file|view_image))$";
+const AGY_HOOK_MATCHER: &str = "call_mcp_tool|read_file|write_file|edit_file";
 const MAX_CONFIG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 512 * 1024;
 const EXPECTED_TOOLS: [&str; 6] = [
@@ -142,6 +145,13 @@ pub struct ClientSetupStatus {
     pub skill_state_detail: String,
     pub can_auto_write_skill: bool,
     pub skill_manual_zip: bool,
+    pub hook_supported: bool,
+    pub hook_target_path: String,
+    pub hook_script_path: Option<String>,
+    pub hook_state: String,
+    pub hook_state_detail: String,
+    pub can_auto_write_hook: bool,
+    pub hook_preview: String,
     pub config_preview: String,
     pub full_new_file_preview: String,
     pub raw_fields: Option<RawMcpFields>,
@@ -177,6 +187,8 @@ pub struct ApplyAgentSetupInput {
     pub client: AgentClient,
     pub install_mcp: bool,
     pub install_skill: bool,
+    #[serde(default)]
+    pub install_hook: bool,
     pub workbuddy_target: Option<WorkbuddyTarget>,
     pub expected_fingerprint: String,
 }
@@ -196,6 +208,7 @@ pub struct ApplyAgentSetupResult {
     pub ok: bool,
     pub skill: ApplyItemResult,
     pub mcp: ApplyItemResult,
+    pub hook: ApplyItemResult,
     pub next_steps: Vec<String>,
 }
 
@@ -357,6 +370,502 @@ fn resolve_mcp_entry(resources: &Path) -> McpEntryInfo {
         warning: Some(
             "未找到安装包内置的 SSH MCP 组件（resources/mcp-ssh-server/dist/index.js），请重新下载安装最新版 ZLoft。".into(),
         ),
+    }
+}
+
+struct BundledHookAssets {
+    codex_guard_path: Option<PathBuf>,
+    codex_blocked_reason: Option<String>,
+    agy_script_content: Option<String>,
+}
+
+fn resolve_hook_assets(resources: &Path, mcp_entry: &McpEntryInfo) -> BundledHookAssets {
+    #[allow(unused_mut)]
+    let (mut codex_guard, mut agy_guard) = server_hub::find_bundled_hook_paths(resources);
+    #[cfg(debug_assertions)]
+    {
+        if codex_guard.is_none() {
+            codex_guard = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(|p| p.join("mcp/zloft-ssh-guard/guard.mjs"))
+                .filter(|p| p.is_file());
+        }
+        if agy_guard.is_none() {
+            agy_guard = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(|p| p.join("mcp/zloft-ssh-guard/antigravity/zloft_ssh_guard.py"))
+                .filter(|p| p.is_file());
+        }
+    }
+    let codex_guard_path = codex_guard.map(|p| crate::platform::canonicalize(&p).unwrap_or(p));
+    let codex_blocked_reason = if mcp_entry.blocked {
+        mcp_entry.warning.clone()
+    } else if codex_guard_path.is_none() {
+        Some("未找到安装包内置的 Codex 安检 Hook 组件（hooks/zloft-ssh-guard/guard.mjs），请重新下载最新版 ZLoft。".into())
+    } else {
+        None
+    };
+    let agy_script_content = agy_guard
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.replace("\r\n", "\n"));
+    BundledHookAssets {
+        codex_guard_path,
+        codex_blocked_reason,
+        agy_script_content,
+    }
+}
+
+fn detect_python3() -> Option<String> {
+    let candidates: &[(&str, &[&str], &str)] = if cfg!(windows) {
+        &[
+            ("python", &["--version"], "python"),
+            ("python3", &["--version"], "python3"),
+            ("py", &["-3", "--version"], "py -3"),
+        ]
+    } else {
+        &[
+            ("python3", &["--version"], "python3"),
+            ("python", &["--version"], "python"),
+        ]
+    };
+    for (bin, args, label) in candidates {
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+        if let Ok(output) = cmd.args(*args).output() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.success()
+                && (stdout.contains("Python 3.") || stderr.contains("Python 3."))
+            {
+                return Some((*label).to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn format_codex_hook_command(node_path: &Path, guard_path: &Path) -> Result<String> {
+    let node_resolved = crate::platform::canonicalize(node_path).unwrap_or_else(|_| node_path.to_path_buf());
+    let guard_resolved = crate::platform::canonicalize(guard_path).unwrap_or_else(|_| guard_path.to_path_buf());
+    let node_s = node_resolved
+        .to_str()
+        .ok_or_else(|| "Node 路径包含非法 UTF-8 字符。".to_owned())?;
+    let guard_s = guard_resolved
+        .to_str()
+        .ok_or_else(|| "Hook 脚本路径包含非法 UTF-8 字符。".to_owned())?;
+    if [node_s, guard_s]
+        .iter()
+        .any(|s| s.contains('\r') || s.contains('\n') || s.contains('\0'))
+    {
+        return Err("路径包含控制字符，已拒绝生成 Hook 命令。".into());
+    }
+    if cfg!(windows) {
+        if [node_s, guard_s].iter().any(|s| {
+            s.chars()
+                .any(|c| matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'))
+        }) {
+            return Err("路径包含弯单引号，请改用手工配置。".into());
+        }
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        Ok(format!("& {} {}", q(node_s), q(guard_s)))
+    } else {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        Ok(format!("{} {}", q(node_s), q(guard_s)))
+    }
+}
+
+fn format_antigravity_hook_command(
+    python_cmd: &str,
+    script_path: &Path,
+    session_start: bool,
+) -> Result<String> {
+    let script_s = script_path
+        .to_str()
+        .ok_or_else(|| "Antigravity Hook 脚本路径包含非法 UTF-8 字符。".to_owned())?;
+    if python_cmd.contains('\r')
+        || python_cmd.contains('\n')
+        || python_cmd.contains('\0')
+        || script_s.contains('\r')
+        || script_s.contains('\n')
+        || script_s.contains('\0')
+    {
+        return Err("Python 或脚本路径包含控制字符。".into());
+    }
+    let suffix = if session_start { " --session-start" } else { "" };
+    if cfg!(windows) {
+        if script_s.contains('"') {
+            return Err("Windows 脚本路径不能包含双引号。".into());
+        }
+        let norm = script_s.replace('/', "\\");
+        Ok(format!("{python_cmd} \"{norm}\"{suffix}"))
+    } else {
+        let safe_bare = script_s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | ',' | '-'));
+        let quoted = if safe_bare {
+            script_s.to_owned()
+        } else {
+            format!("'{}'", script_s.replace('\'', r"'\''"))
+        };
+        Ok(format!("{python_cmd} {quoted}{suffix}"))
+    }
+}
+
+fn build_codex_hook_groups(command: &str) -> (serde_json::Value, serde_json::Value) {
+    let session_group = serde_json::json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": 10,
+                "statusMessage": HOOK_KEY,
+                "onFailure": "block"
+            }
+        ]
+    });
+    let pre_group = serde_json::json!({
+        "matcher": CODEX_HOOK_MATCHER,
+        "hooks": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": 120,
+                "statusMessage": HOOK_KEY,
+                "onFailure": "block"
+            }
+        ]
+    });
+    (session_group, pre_group)
+}
+
+fn format_codex_hook_preview(command: &str) -> String {
+    let (session_group, pre_group) = build_codex_hook_groups(command);
+    let obj = serde_json::json!({
+        "hooks": {
+            "SessionStart": [session_group],
+            "PreToolUse": [pre_group]
+        }
+    });
+    serde_json::to_string_pretty(&obj).unwrap_or_default() + "\n"
+}
+
+fn is_owned_codex_hook_handler(handler: &serde_json::Value) -> bool {
+    let Some(obj) = handler.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) != Some("command") {
+        return false;
+    }
+    if obj.get("statusMessage").and_then(|v| v.as_str()) == Some(HOOK_KEY) {
+        return true;
+    }
+    obj.get("command").and_then(|v| v.as_str()).is_some_and(|c| {
+        let lower = c.replace('\\', "/").to_ascii_lowercase();
+        lower.contains("zloft-ssh-guard/guard.mjs")
+    })
+}
+
+fn plan_codex_hook_merge(existing_bytes: Option<&[u8]>, expected_command: &str) -> ConfigMergePlan {
+    let (session_group, pre_group) = build_codex_hook_groups(expected_command);
+    let Some(bytes) = existing_bytes else {
+        return ConfigMergePlan::Write {
+            new_bytes: format_codex_hook_preview(expected_command).into_bytes(),
+            detail: "尚未存在 ~/.codex/hooks.json，将新建并写入 zloft-ssh-guard 强安检 Hook（写入后须在 Codex 输入 /hooks 信任）。".into(),
+        };
+    };
+
+    if bytes.is_empty() {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 hooks.json 为空（0 字节），已拒绝自动覆盖，请先检查或手工配置。".into(),
+        };
+    }
+    let (has_bom, text) = match detect_bom_and_text(bytes) {
+        Ok(v) => v,
+        Err(detail) => return ConfigMergePlan::InvalidFile { detail },
+    };
+    if text.trim().is_empty() {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 hooks.json 仅含空白字符，已拒绝自动覆盖。".into(),
+        };
+    }
+    if let Err(err) = serde_json::from_str::<StrictJsonGuard>(text) {
+        return ConfigMergePlan::InvalidFile {
+            detail: format!("现有 hooks.json 存在语法错误或重复键，已拒绝自动写入：{err}"),
+        };
+    }
+    let mut parsed: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(err) => {
+            return ConfigMergePlan::InvalidFile {
+                detail: format!("现有 hooks.json 解析失败：{err}"),
+            };
+        }
+    };
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 hooks.json 根节点不是 JSON 对象。".into(),
+        };
+    };
+
+    if let Some(hooks_val) = root_obj.get("hooks") {
+        let Some(hooks_obj) = hooks_val.as_object() else {
+            return ConfigMergePlan::Blocked {
+                detail: "现有 hooks.json 中 `hooks` 字段不是 JSON 对象，请手工编辑。".into(),
+            };
+        };
+        let mut owned_session = Vec::new();
+        let mut owned_pre = Vec::new();
+        for (ev, bucket) in [("SessionStart", &mut owned_session), ("PreToolUse", &mut owned_pre)] {
+            if let Some(arr_val) = hooks_obj.get(ev) {
+                let Some(arr) = arr_val.as_array() else {
+                    return ConfigMergePlan::Blocked {
+                        detail: format!("现有 hooks.json 中 `hooks.{ev}` 不是数组结构，请手工编辑。"),
+                    };
+                };
+                for group in arr {
+                    let Some(g_obj) = group.as_object() else {
+                        return ConfigMergePlan::Blocked {
+                            detail: format!("现有 hooks.json 中 `hooks.{ev}` 含非对象项，请手工编辑。"),
+                        };
+                    };
+                    let Some(h_arr) = g_obj.get("hooks").and_then(|v| v.as_array()) else {
+                        return ConfigMergePlan::Blocked {
+                            detail: format!("现有 hooks.json 中 `hooks.{ev}` 缺少 hooks 数组，请手工编辑。"),
+                        };
+                    };
+                    for h in h_arr {
+                        if is_owned_codex_hook_handler(h) {
+                            bucket.push((g_obj.get("matcher").and_then(|v| v.as_str()).map(str::to_owned), h.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if !owned_session.is_empty() || !owned_pre.is_empty() {
+            let expected_s = &session_group["hooks"][0];
+            let expected_p = &pre_group["hooks"][0];
+            let exact_match = owned_session.len() == 1
+                && owned_pre.len() == 1
+                && owned_session[0].1 == *expected_s
+                && owned_pre[0].0.as_deref() == Some(CODEX_HOOK_MATCHER)
+                && owned_pre[0].1 == *expected_p;
+            if exact_match {
+                return ConfigMergePlan::AlreadyMatched {
+                    detail: "hooks.json 中已安装一致的 zloft-ssh-guard 强安检 Hook（请确保已在 Codex /hooks 中信任）。".into(),
+                };
+            }
+            return ConfigMergePlan::Conflict {
+                detail: "检测到已安装的 zloft-ssh-guard Hook（指向其他路径如源码目录或含自定义设置），已保留原配置不覆盖。".into(),
+                diff_fields: vec!["hooks".into()],
+            };
+        }
+    }
+
+    let hooks_entry = root_obj
+        .entry("hooks".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(hooks_obj) = hooks_entry.as_object_mut() else {
+        return ConfigMergePlan::Blocked {
+            detail: "现有 hooks.json 中 `hooks` 不是 JSON 对象。".into(),
+        };
+    };
+    hooks_obj
+        .entry("SessionStart".to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .unwrap()
+        .push(session_group);
+    hooks_obj
+        .entry("PreToolUse".to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .unwrap()
+        .push(pre_group);
+
+    let eol = detect_line_ending(text);
+    let mut rendered = serde_json::to_string_pretty(&parsed).unwrap_or_default() + "\n";
+    if eol == "\r\n" {
+        rendered = rendered.replace('\n', "\r\n");
+    }
+    let mut out = String::with_capacity(rendered.len() + 4);
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&rendered);
+    ConfigMergePlan::Write {
+        new_bytes: out.into_bytes(),
+        detail: "将在保留现有 hooks.json 其他 Hook 的前提下，追加 zloft-ssh-guard 强安检 Hook（写入后须在 Codex 输入 /hooks 信任）。".into(),
+    }
+}
+
+fn build_antigravity_hook_entry(session_cmd: &str, pre_cmd: &str) -> serde_json::Value {
+    serde_json::json!({
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": session_cmd,
+                "timeout": 5
+            }
+        ],
+        "PreToolUse": [
+            {
+                "matcher": AGY_HOOK_MATCHER,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": pre_cmd,
+                        "timeout": 5
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+fn format_antigravity_hook_preview(session_cmd: &str, pre_cmd: &str) -> String {
+    let mut root = serde_json::Map::new();
+    root.insert(
+        HOOK_KEY.into(),
+        build_antigravity_hook_entry(session_cmd, pre_cmd),
+    );
+    serde_json::to_string_pretty(&serde_json::Value::Object(root)).unwrap_or_default() + "\n"
+}
+
+fn plan_antigravity_hook_merge(
+    existing_hooks_bytes: Option<&[u8]>,
+    existing_script_bytes: Option<&[u8]>,
+    bundled_script: &str,
+    session_cmd: &str,
+    pre_cmd: &str,
+) -> ConfigMergePlan {
+    let script_matches = existing_script_bytes.is_some_and(|b| {
+        std::str::from_utf8(b)
+            .ok()
+            .is_some_and(|s| normalize_lf(s) == normalize_lf(bundled_script))
+    });
+    let script_conflict = existing_script_bytes.is_some() && !script_matches;
+
+    let Some(bytes) = existing_hooks_bytes else {
+        if script_conflict {
+            return ConfigMergePlan::Conflict {
+                detail: "检测到 ~/.gemini/config/scripts/zloft_ssh_guard.py 已存在自定义脚本，已保留原文件不覆盖。".into(),
+                diff_fields: vec!["zloft_ssh_guard.py".into()],
+            };
+        }
+        return ConfigMergePlan::Write {
+            new_bytes: format_antigravity_hook_preview(session_cmd, pre_cmd).into_bytes(),
+            detail: "将写入 ~/.gemini/config/scripts/zloft_ssh_guard.py 并新建 ~/.gemini/config/hooks.json 启用强安检 Hook。".into(),
+        };
+    };
+
+    if bytes.is_empty() {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 ~/.gemini/config/hooks.json 为空（0 字节），已拒绝自动覆盖。".into(),
+        };
+    }
+    let (has_bom, text) = match detect_bom_and_text(bytes) {
+        Ok(v) => v,
+        Err(detail) => return ConfigMergePlan::InvalidFile { detail },
+    };
+    if text.trim().is_empty() {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 ~/.gemini/config/hooks.json 仅含空白字符，已拒绝自动覆盖。".into(),
+        };
+    }
+    if let Err(err) = serde_json::from_str::<StrictJsonGuard>(text) {
+        return ConfigMergePlan::InvalidFile {
+            detail: format!("现有 ~/.gemini/config/hooks.json 存在语法错误或重复键：{err}"),
+        };
+    }
+    let mut parsed: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(err) => {
+            return ConfigMergePlan::InvalidFile {
+                detail: format!("现有 ~/.gemini/config/hooks.json 解析失败：{err}"),
+            };
+        }
+    };
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return ConfigMergePlan::InvalidFile {
+            detail: "现有 ~/.gemini/config/hooks.json 根节点不是 JSON 对象。".into(),
+        };
+    };
+
+    if let Some(existing_entry) = root_obj.get(HOOK_KEY) {
+        let Some(entry_obj) = existing_entry.as_object() else {
+            return ConfigMergePlan::Conflict {
+                detail: "hooks.json 中已存在 zloft-ssh-guard 但结构非对象，已保留原配置不覆盖。".into(),
+                diff_fields: vec![HOOK_KEY.into()],
+            };
+        };
+        if entry_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            return ConfigMergePlan::Conflict {
+                detail: "hooks.json 中 zloft-ssh-guard 当前已禁用（enabled: false），已保留原配置不覆盖。".into(),
+                diff_fields: vec!["enabled".into()],
+            };
+        }
+        let has_session = entry_obj
+            .get("SessionStart")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|c| c.contains("zloft_ssh_guard.py"))
+                })
+            });
+        let has_pre = entry_obj
+            .get("PreToolUse")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|group| {
+                    group.get("matcher").and_then(|m| m.as_str()) == Some(AGY_HOOK_MATCHER)
+                        && group.get("hooks").and_then(|h| h.as_array()).is_some_and(|hs| {
+                            hs.iter().any(|h| {
+                                h.get("command")
+                                    .and_then(|c| c.as_str())
+                                    .is_some_and(|c| c.contains("zloft_ssh_guard.py"))
+                            })
+                        })
+                })
+            });
+        if has_session && has_pre && script_matches {
+            return ConfigMergePlan::AlreadyMatched {
+                detail: "Antigravity 已安装同版 zloft-ssh-guard 强安检 Hook（新开会话顶部可见 🛡️ 安检徽章）。".into(),
+            };
+        }
+        return ConfigMergePlan::Conflict {
+            detail: "检测到已安装的 zloft-ssh-guard Hook 或自定义安检脚本（zloft_ssh_guard.py），已保留原配置不覆盖。".into(),
+            diff_fields: vec![HOOK_KEY.into()],
+        };
+    }
+
+    if script_conflict {
+        return ConfigMergePlan::Conflict {
+            detail: "检测到 ~/.gemini/config/scripts/zloft_ssh_guard.py 已存在自定义脚本，已保留原文件不覆盖。".into(),
+            diff_fields: vec!["zloft_ssh_guard.py".into()],
+        };
+    }
+
+    root_obj.insert(
+        HOOK_KEY.into(),
+        build_antigravity_hook_entry(session_cmd, pre_cmd),
+    );
+    let eol = detect_line_ending(text);
+    let mut rendered = serde_json::to_string_pretty(&parsed).unwrap_or_default() + "\n";
+    if eol == "\r\n" {
+        rendered = rendered.replace('\n', "\r\n");
+    }
+    let mut out = String::with_capacity(rendered.len() + 4);
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&rendered);
+    ConfigMergePlan::Write {
+        new_bytes: out.into_bytes(),
+        detail: "将写入 ~/.gemini/config/scripts/zloft_ssh_guard.py 并在保留其他 Hook 的前提下安全合入 ~/.gemini/config/hooks.json。".into(),
     }
 }
 
@@ -1630,9 +2139,12 @@ fn inspect_client_skill(
 fn inspect_single_client(
     client: AgentClient,
     home: &Path,
+    node: &NodeCheckInfo,
     planned: Option<&PlannedMcp>,
     planned_err: Option<&str>,
     bundled_skill: Option<&str>,
+    hook_assets: &BundledHookAssets,
+    python3_cmd: Option<&str>,
     workbuddy_override: Option<WorkbuddyTarget>,
 ) -> ClientSetupStatus {
     let (codex_anchor, codex_root) = codex_home_dir(home);
@@ -1726,7 +2238,136 @@ fn inspect_single_client(
     let existing_cfg_res = read_bounded_file(&anchor, &config_path, MAX_CONFIG_BYTES);
     let existing_skill_res = read_bounded_file(&skill_info.anchor, &skill_info.target_path, MAX_SKILL_BYTES);
 
-    let fingerprint = compute_snapshot_fingerprint(&[
+    // Inspect client PreToolUse security hook
+    let (
+        hook_supported,
+        hook_target_path_buf,
+        hook_script_path_buf,
+        existing_hook_bytes,
+        existing_hook_script_bytes,
+        hook_state,
+        hook_state_detail,
+        can_auto_write_hook,
+        hook_preview,
+    ) = match client {
+        AgentClient::Codex => {
+            let hooks_file = codex_root.join("hooks.json");
+            let existing_hooks = read_bounded_file(&codex_anchor, &hooks_file, MAX_CONFIG_BYTES);
+            let existing_raw = existing_hooks.as_ref().ok().and_then(|o| o.clone());
+            let (state, detail, writable, preview, script_path) = if let Some(reason) =
+                hook_assets.codex_blocked_reason.as_deref()
+            {
+                ("blocked".to_owned(), reason.to_owned(), false, String::new(), None)
+            } else if !node.found || !node.meets_baseline {
+                ("blocked".to_owned(), node.message.clone(), false, String::new(), None)
+            } else {
+                let guard_path = hook_assets.codex_guard_path.as_ref().unwrap();
+                let node_path = Path::new(node.path.as_deref().unwrap());
+                match format_codex_hook_command(node_path, guard_path) {
+                    Err(e) => ("blocked".to_owned(), e, false, String::new(), Some(guard_path.clone())),
+                    Ok(cmd) => {
+                        let preview = format_codex_hook_preview(&cmd);
+                        match &existing_hooks {
+                            Err(e) => ("invalid_file".to_owned(), e.clone(), false, preview, Some(guard_path.clone())),
+                            Ok(bytes_opt) => match plan_codex_hook_merge(bytes_opt.as_deref(), &cmd) {
+                                ConfigMergePlan::AlreadyMatched { detail } => {
+                                    ("configured_match".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                }
+                                ConfigMergePlan::Write { detail, .. } => {
+                                    ("missing".to_owned(), detail, true, preview, Some(guard_path.clone()))
+                                }
+                                ConfigMergePlan::Conflict { detail, .. } => {
+                                    ("configured_conflict".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                }
+                                ConfigMergePlan::InvalidFile { detail } => {
+                                    ("invalid_file".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                }
+                                ConfigMergePlan::Blocked { detail } => {
+                                    ("blocked".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                }
+                            },
+                        }
+                    }
+                }
+            };
+            (true, Some(hooks_file), script_path, existing_raw, None, state, detail, writable, preview)
+        }
+        AgentClient::Antigravity => {
+            let gemini_cfg = home.join(".gemini").join("config");
+            let hooks_file = gemini_cfg.join("hooks.json");
+            let script_file = gemini_cfg.join("scripts").join("zloft_ssh_guard.py");
+            let existing_hooks = read_bounded_file(home, &hooks_file, MAX_CONFIG_BYTES);
+            let existing_script = read_bounded_file(home, &script_file, MAX_SKILL_BYTES);
+            let existing_hooks_raw = existing_hooks.as_ref().ok().and_then(|o| o.clone());
+            let existing_script_raw = existing_script.as_ref().ok().and_then(|o| o.clone());
+            let (state, detail, writable, preview) = if hook_assets.agy_script_content.is_none() {
+                (
+                    "blocked".to_owned(),
+                    "未找到安装包内置的 Antigravity 安检脚本（hooks/antigravity/zloft_ssh_guard.py），请重新下载最新版 ZLoft。".to_owned(),
+                    false,
+                    String::new(),
+                )
+            } else if let Some(py_cmd) = python3_cmd {
+                let bundled_py = hook_assets.agy_script_content.as_deref().unwrap();
+                match (
+                    format_antigravity_hook_command(py_cmd, &script_file, true),
+                    format_antigravity_hook_command(py_cmd, &script_file, false),
+                ) {
+                    (Ok(session_cmd), Ok(pre_cmd)) => {
+                        let preview = format_antigravity_hook_preview(&session_cmd, &pre_cmd);
+                        match (&existing_hooks, &existing_script) {
+                            (Err(e), _) | (_, Err(e)) => ("invalid_file".to_owned(), e.clone(), false, preview),
+                            (Ok(h_opt), Ok(s_opt)) => match plan_antigravity_hook_merge(
+                                h_opt.as_deref(),
+                                s_opt.as_deref(),
+                                bundled_py,
+                                &session_cmd,
+                                &pre_cmd,
+                            ) {
+                                ConfigMergePlan::AlreadyMatched { detail } => {
+                                    ("configured_match".to_owned(), detail, false, preview)
+                                }
+                                ConfigMergePlan::Write { detail, .. } => {
+                                    ("missing".to_owned(), detail, true, preview)
+                                }
+                                ConfigMergePlan::Conflict { detail, .. } => {
+                                    ("configured_conflict".to_owned(), detail, false, preview)
+                                }
+                                ConfigMergePlan::InvalidFile { detail } => {
+                                    ("invalid_file".to_owned(), detail, false, preview)
+                                }
+                                ConfigMergePlan::Blocked { detail } => {
+                                    ("blocked".to_owned(), detail, false, preview)
+                                }
+                            },
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => ("blocked".to_owned(), e, false, String::new()),
+                }
+            } else {
+                (
+                    "blocked".to_owned(),
+                    "未检测到 Python 3 运行时。Antigravity 版强安检 Hook 依赖 Python 3 标准库（零第三方依赖），安装 Python 3 后点击刷新即可一键写入。".to_owned(),
+                    false,
+                    String::new(),
+                )
+            };
+            (true, Some(hooks_file), Some(script_file), existing_hooks_raw, existing_script_raw, state, detail, writable, preview)
+        }
+        AgentClient::Workbuddy => (
+            false,
+            None,
+            None,
+            None,
+            None,
+            "unsupported".to_owned(),
+            "WorkBuddy 目前无公开的本地 PreToolUse Hook 拦截接口，请保持客户端自带工具审批确认开启，并优先为生产主机配置最小权限账号。".to_owned(),
+            false,
+            String::new(),
+        ),
+    };
+
+    let mut fp_entries: Vec<(&Path, Option<&[u8]>)> = vec![
         (
             &config_path,
             existing_cfg_res.as_ref().ok().and_then(|o| o.as_deref()),
@@ -1735,7 +2376,16 @@ fn inspect_single_client(
             &skill_info.target_path,
             existing_skill_res.as_ref().ok().and_then(|o| o.as_deref()),
         ),
-    ]);
+    ];
+    if let Some(ref hp) = hook_target_path_buf {
+        fp_entries.push((hp.as_path(), existing_hook_bytes.as_deref()));
+    }
+    if client == AgentClient::Antigravity {
+        if let Some(ref sp) = hook_script_path_buf {
+            fp_entries.push((sp.as_path(), existing_hook_script_bytes.as_deref()));
+        }
+    }
+    let fingerprint = compute_snapshot_fingerprint(&fp_entries);
 
     let (config_preview, full_new_file_preview, raw_fields) = match planned {
         Some(p) => {
@@ -1831,6 +2481,15 @@ fn inspect_single_client(
         skill_state_detail: skill_info.detail,
         can_auto_write_skill: skill_info.can_auto_write,
         skill_manual_zip: skill_info.manual_zip,
+        hook_supported,
+        hook_target_path: hook_target_path_buf
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        hook_script_path: hook_script_path_buf.map(|p| p.to_string_lossy().into_owned()),
+        hook_state,
+        hook_state_detail,
+        can_auto_write_hook,
+        hook_preview,
         config_preview,
         full_new_file_preview,
         raw_fields,
@@ -1847,6 +2506,8 @@ pub fn inspect_agent_setup(
     let node = inspect_node(custom_node);
     let mcp_entry = resolve_mcp_entry(resources);
     let skill_asset = resolve_skill_asset(resources);
+    let hook_assets = resolve_hook_assets(resources, &mcp_entry);
+    let python3_cmd = detect_python3();
     let server_hub = inspect_server_hub_readonly(&home);
 
     let planned_res = build_planned_mcp(&node, &mcp_entry, &server_hub);
@@ -1863,9 +2524,12 @@ pub fn inspect_agent_setup(
         inspect_single_client(
             client,
             &home,
+            &node,
             planned,
             planned_err,
             skill_asset.content.as_deref(),
+            &hook_assets,
+            python3_cmd.as_deref(),
             if client == AgentClient::Workbuddy {
                 workbuddy_target
             } else {
@@ -2141,8 +2805,8 @@ pub fn apply_agent_setup(
     custom_node: Option<&Path>,
     input: ApplyAgentSetupInput,
 ) -> Result<ApplyAgentSetupResult> {
-    if !input.install_mcp && !input.install_skill {
-        return Err("请至少勾选一项要写入的内容（MCP 配置或通用技能）。".into());
+    if !input.install_mcp && !input.install_skill && !input.install_hook {
+        return Err("请至少勾选一项要写入的内容（MCP 配置、通用技能或强安检 Hook）。".into());
     }
     let home = hub::home()?;
     let inspection = inspect_agent_setup(resources, custom_node, input.workbuddy_target)?;
@@ -2153,7 +2817,7 @@ pub fn apply_agent_setup(
         .ok_or("未知的桌面客户端。")?;
 
     if client_status.snapshot_fingerprint != input.expected_fingerprint {
-        return Err("检测到目标配置文件或技能在预览后发生变化，已停止写入；请刷新预览后重试。".into());
+        return Err("检测到目标配置文件、技能或 Hook 在预览后发生变化，已停止写入；请刷新预览后重试。".into());
     }
 
     // Re-check and initialize default missing hub only when explicitly applying MCP.
@@ -2179,8 +2843,10 @@ pub fn apply_agent_setup(
     };
     let config_path = PathBuf::from(&client_status.config_path);
     let skill_path = PathBuf::from(&client_status.skill_target_path);
+    let hook_path = (!client_status.hook_target_path.is_empty())
+        .then(|| PathBuf::from(&client_status.hook_target_path));
 
-    // Pre-check BOTH targets before writing either one.
+    // Pre-check ALL targets before writing any of them.
     let skill_bytes_to_write: Option<Vec<u8>> = if input.install_skill {
         if client_status.skill_manual_zip {
             None
@@ -2234,6 +2900,106 @@ pub fn apply_agent_setup(
         None
     };
 
+    struct HookWritePlan {
+        hooks_path: PathBuf,
+        hooks_anchor: PathBuf,
+        hooks_new_bytes: Vec<u8>,
+        hooks_existing: Option<Vec<u8>>,
+        agy_script: Option<(PathBuf, Vec<u8>, Option<Vec<u8>>)>,
+    }
+
+    let hook_write_plan: Option<HookWritePlan> = if input.install_hook {
+        if !client_status.hook_supported {
+            None
+        } else if client_status.hook_state == "configured_match" {
+            None
+        } else if !client_status.can_auto_write_hook {
+            return Err(client_status.hook_state_detail.clone());
+        } else {
+            let hook_assets = resolve_hook_assets(resources, &inspection.mcp_entry);
+            let target_hooks_path = hook_path
+                .clone()
+                .ok_or("未能确定目标 hooks.json 路径。")?;
+            match input.client {
+                AgentClient::Codex => {
+                    let guard_path = hook_assets
+                        .codex_guard_path
+                        .ok_or("缺少内置 Codex 安检 Hook 组件。")?;
+                    let node_path = inspection
+                        .node
+                        .path
+                        .as_deref()
+                        .ok_or("未检测到可用的 Node.js 22.15+。")?;
+                    let cmd = format_codex_hook_command(Path::new(node_path), &guard_path)?;
+                    let existing =
+                        read_bounded_file(&codex_anchor, &target_hooks_path, MAX_CONFIG_BYTES)?;
+                    match plan_codex_hook_merge(existing.as_deref(), &cmd) {
+                        ConfigMergePlan::Write { new_bytes, .. } => Some(HookWritePlan {
+                            hooks_path: target_hooks_path,
+                            hooks_anchor: codex_anchor.clone(),
+                            hooks_new_bytes: new_bytes,
+                            hooks_existing: existing,
+                            agy_script: None,
+                        }),
+                        ConfigMergePlan::AlreadyMatched { .. } => None,
+                        ConfigMergePlan::Conflict { detail, .. }
+                        | ConfigMergePlan::InvalidFile { detail }
+                        | ConfigMergePlan::Blocked { detail } => return Err(detail),
+                    }
+                }
+                AgentClient::Antigravity => {
+                    let py_cmd = detect_python3().ok_or("未检测到 Python 3 运行时。")?;
+                    let bundled_py = hook_assets
+                        .agy_script_content
+                        .ok_or("缺少内置 Antigravity 安检脚本。")?;
+                    let script_path = home
+                        .join(".gemini")
+                        .join("config")
+                        .join("scripts")
+                        .join("zloft_ssh_guard.py");
+                    check_no_symlink_components(&home, &script_path, false)?;
+                    let existing_hooks =
+                        read_bounded_file(&home, &target_hooks_path, MAX_CONFIG_BYTES)?;
+                    let existing_script =
+                        read_bounded_file(&home, &script_path, MAX_SKILL_BYTES)?;
+                    let session_cmd = format_antigravity_hook_command(&py_cmd, &script_path, true)?;
+                    let pre_cmd = format_antigravity_hook_command(&py_cmd, &script_path, false)?;
+                    match plan_antigravity_hook_merge(
+                        existing_hooks.as_deref(),
+                        existing_script.as_deref(),
+                        &bundled_py,
+                        &session_cmd,
+                        &pre_cmd,
+                    ) {
+                        ConfigMergePlan::Write { new_bytes, .. } => {
+                            let need_script = existing_script.as_deref().is_none_or(|b| {
+                                std::str::from_utf8(b).ok().is_none_or(|s| {
+                                    normalize_lf(s) != normalize_lf(&bundled_py)
+                                })
+                            });
+                            Some(HookWritePlan {
+                                hooks_path: target_hooks_path,
+                                hooks_anchor: home.clone(),
+                                hooks_new_bytes: new_bytes,
+                                hooks_existing: existing_hooks,
+                                agy_script: need_script.then(|| {
+                                    (script_path, bundled_py.into_bytes(), existing_script)
+                                }),
+                            })
+                        }
+                        ConfigMergePlan::AlreadyMatched { .. } => None,
+                        ConfigMergePlan::Conflict { detail, .. }
+                        | ConfigMergePlan::InvalidFile { detail }
+                        | ConfigMergePlan::Blocked { detail } => return Err(detail),
+                    }
+                }
+                AgentClient::Workbuddy => None,
+            }
+        }
+    } else {
+        None
+    };
+
     // Step 1: Write Skill first (if requested and needed)
     let skill_result = if !input.install_skill {
         ApplyItemResult {
@@ -2265,13 +3031,19 @@ pub fn apply_agent_setup(
                         status: "error".into(),
                         path: Some(skill_path.to_string_lossy().into_owned()),
                         backup_path: None,
-                        message: format!("写入技能失败（尚未改动 MCP 配置）：{err}"),
+                        message: format!("写入技能失败（尚未改动 MCP 或 Hook 配置）：{err}"),
                     },
                     mcp: ApplyItemResult {
                         status: "skipped".into(),
                         path: Some(config_path.to_string_lossy().into_owned()),
                         backup_path: None,
                         message: "因前一步失败而未修改 MCP 配置。".into(),
+                    },
+                    hook: ApplyItemResult {
+                        status: "skipped".into(),
+                        path: hook_path.map(|p| p.to_string_lossy().into_owned()),
+                        backup_path: None,
+                        message: "因前一步失败而未修改 Hook 配置。".into(),
                     },
                     next_steps: vec!["请根据报错检查目录权限后重试。".into()],
                 });
@@ -2347,17 +3119,133 @@ pub fn apply_agent_setup(
         }
     };
 
-    let ok = skill_result.status != "error" && mcp_result.status != "error";
+    // Step 3: Write PreToolUse security Hook (if requested and needed)
+    let hook_result = if !input.install_hook {
+        ApplyItemResult {
+            status: "skipped".into(),
+            path: hook_path.map(|p| p.to_string_lossy().into_owned()),
+            backup_path: None,
+            message: if client_status.hook_supported {
+                "未勾选安装强安检 Hook（推荐启用以替代纯提示词确认）。".into()
+            } else {
+                client_status.hook_state_detail.clone()
+            },
+        }
+    } else if !client_status.hook_supported {
+        ApplyItemResult {
+            status: "unsupported".into(),
+            path: None,
+            backup_path: None,
+            message: client_status.hook_state_detail.clone(),
+        }
+    } else if let Some(plan) = hook_write_plan {
+        let mut script_err: Option<String> = None;
+        if let Some((script_path, script_bytes, existing_script)) = plan.agy_script {
+            match write_file_safely(
+                &home,
+                &script_path,
+                &script_bytes,
+                existing_script.as_deref(),
+                false,
+            ) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
+                    }
+                }
+                Err(e) => script_err = Some(format!("写入安检脚本失败（尚未修改 hooks.json）：{e}")),
+            }
+        }
+        if let Some(err) = script_err {
+            ApplyItemResult {
+                status: "error".into(),
+                path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                backup_path: None,
+                message: err,
+            }
+        } else {
+            match write_file_safely(
+                &plan.hooks_anchor,
+                &plan.hooks_path,
+                &plan.hooks_new_bytes,
+                plan.hooks_existing.as_deref(),
+                true,
+            ) {
+                Ok(bak) => {
+                    let verify_ok = detect_bom_and_text(&plan.hooks_new_bytes)
+                        .ok()
+                        .and_then(|(_, t)| serde_json::from_str::<StrictJsonGuard>(t).ok())
+                        .is_some();
+                    if !verify_ok {
+                        ApplyItemResult {
+                            status: "error".into(),
+                            path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                            backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
+                            message: "hooks.json 写入后语法复核异常，请立即对照备份检查。".into(),
+                        }
+                    } else {
+                        ApplyItemResult {
+                            status: "written".into(),
+                            path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                            backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
+                            message: "强安检 Hook（zloft-ssh-guard）已安全写入。".into(),
+                        }
+                    }
+                }
+                Err(err) => ApplyItemResult {
+                    status: "error".into(),
+                    path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                    backup_path: None,
+                    message: format!("写入 hooks.json 失败：{err}"),
+                },
+            }
+        }
+    } else {
+        ApplyItemResult {
+            status: "unchanged".into(),
+            path: hook_path.map(|p| p.to_string_lossy().into_owned()),
+            backup_path: None,
+            message: client_status.hook_state_detail.clone(),
+        }
+    };
+
+    let ok = skill_result.status != "error"
+        && mcp_result.status != "error"
+        && hook_result.status != "error";
+    let hook_active_or_written =
+        hook_result.status == "written" || client_status.hook_state == "configured_match";
     let next_steps = match input.client {
-        AgentClient::Codex => vec![
-            "先保存工作并彻底退出 Codex 桌面端（含系统托盘或后台进程），然后重新打开。".into(),
-            "在 Codex 设置 → MCP servers 中确认 zloft-ssh 为已启用状态，并在技能列表确认 zloft-ssh 可见。".into(),
-            "新建对话发送：「请使用 zloft-ssh 技能，只调用一次 host_list，仅告诉我服务器数量，不连接主机，不输出主机详情」。".into(),
-        ],
-        AgentClient::Antigravity => vec![
-            "在 Antigravity 中重载 MCP 服务（Plugins → Installed → MCP Servers）或重开应用。".into(),
-            "新建对话发送：「请使用 zloft-ssh 技能，只调用一次 host_list，仅告诉我服务器数量，不连接主机，不输出主机详情」。".into(),
-        ],
+        AgentClient::Codex => {
+            let mut steps = vec![
+                "先保存工作并彻底退出 Codex 桌面端（含系统托盘或后台进程），然后重新打开。".into(),
+                "在 Codex 设置 → MCP servers 中确认 zloft-ssh 为已启用状态，并在技能列表确认 zloft-ssh 可见。".into(),
+            ];
+            if hook_active_or_written {
+                steps.push(
+                    "【重要】在 Codex 中输入 `/hooks`，找到用户级 `zloft-ssh-guard`，逐一审阅并信任 `SessionStart` 与 `PreToolUse`，然后新开会话生效（未信任前不会拦截）。".into(),
+                );
+            }
+            steps.push(
+                "新建对话发送：「请使用 zloft-ssh 技能，只调用一次 host_list，仅告诉我服务器数量，不连接主机，不输出主机详情」。".into(),
+            );
+            steps
+        }
+        AgentClient::Antigravity => {
+            let mut steps = vec![
+                "在 Antigravity 中重载 MCP 服务（Plugins → Installed → MCP Servers）或重开应用。".into(),
+            ];
+            if hook_active_or_written {
+                steps.push(
+                    "新开会话后，确认顶部出现「🛡️ zloft-ssh 远程安检已开启」徽章，代表强安检 Hook 已生效。".into(),
+                );
+            }
+            steps.push(
+                "新建对话发送：「请使用 zloft-ssh 技能，只调用一次 host_list，仅告诉我服务器数量，不连接主机，不输出主机详情」。".into(),
+            );
+            steps
+        }
         AgentClient::Workbuddy => vec![
             "彻底退出并重新打开 WorkBuddy 桌面端，在「连接器管理 / 插件 → MCP 服务器」中对 zloft-ssh 点击「信任」并启用。".into(),
             "在 WorkBuddy「技能 → 添加技能 → 上传技能」中导入 zloft-ssh.zip 并启用。".into(),
@@ -2369,6 +3257,7 @@ pub fn apply_agent_setup(
         ok,
         skill: skill_result,
         mcp: mcp_result,
+        hook: hook_result,
         next_steps,
     })
 }
@@ -2632,5 +3521,104 @@ mod tests {
             doc["mcp_servers"]["zloft-ssh"]["command"].as_str(),
             Some(planned.command.as_str())
         );
+    }
+
+    #[test]
+    fn codex_and_antigravity_hook_merge_preserves_other_hooks_and_protects_custom() {
+        let codex_cmd = "'/usr/local/bin/node' '/Applications/ZLoft.app/Contents/Resources/resources/mcp-ssh-server/hooks/zloft-ssh-guard/guard.mjs'";
+
+        // Codex: missing hooks.json -> write, then idempotent AlreadyMatched
+        let ConfigMergePlan::Write { new_bytes, .. } = plan_codex_hook_merge(None, codex_cmd)
+        else {
+            panic!("expected write for missing codex hooks.json");
+        };
+        assert!(matches!(
+            plan_codex_hook_merge(Some(&new_bytes), codex_cmd),
+            ConfigMergePlan::AlreadyMatched { .. }
+        ));
+
+        // Codex: existing unrelated hook preserved
+        let existing_codex = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "echo keep" }]
+      }
+    ]
+  }
+}
+"#;
+        let ConfigMergePlan::Write { new_bytes: merged_codex, .. } =
+            plan_codex_hook_merge(Some(existing_codex.as_bytes()), codex_cmd)
+        else {
+            panic!("expected merge into existing codex hooks.json");
+        };
+        let merged_text = std::str::from_utf8(&merged_codex).unwrap();
+        assert!(merged_text.contains("echo keep"));
+        assert!(merged_text.contains("zloft-ssh-guard"));
+        assert!(matches!(
+            plan_codex_hook_merge(Some(&merged_codex), codex_cmd),
+            ConfigMergePlan::AlreadyMatched { .. }
+        ));
+
+        // Codex: existing zloft-ssh-guard pointing to custom checkout -> Conflict, never overwrite
+        let custom_codex = codex_cmd.replace("/Applications/ZLoft.app", "/Users/dev/zloft");
+        let custom_json = format_codex_hook_preview(&custom_codex);
+        assert!(matches!(
+            plan_codex_hook_merge(Some(custom_json.as_bytes()), codex_cmd),
+            ConfigMergePlan::Conflict { .. }
+        ));
+
+        // Antigravity: merge preserves host-connector-guard
+        let bundled_py = "#!/usr/bin/env python3\nprint('ok')\n";
+        let s_cmd = "python3 /Users/demo/.gemini/config/scripts/zloft_ssh_guard.py --session-start";
+        let p_cmd = "python3 /Users/demo/.gemini/config/scripts/zloft_ssh_guard.py";
+        let existing_agy = r#"{
+  "host-connector-guard": { "enabled": false }
+}
+"#;
+        let ConfigMergePlan::Write { new_bytes: merged_agy, .. } = plan_antigravity_hook_merge(
+            Some(existing_agy.as_bytes()),
+            None,
+            bundled_py,
+            s_cmd,
+            p_cmd,
+        ) else {
+            panic!("expected antigravity hook merge");
+        };
+        let agy_text = std::str::from_utf8(&merged_agy).unwrap();
+        assert!(agy_text.contains("host-connector-guard"));
+        assert!(agy_text.contains("zloft-ssh-guard"));
+
+        // Antigravity: tilde command + matching script -> AlreadyMatched
+        let tilde_agy = r#"{
+  "zloft-ssh-guard": {
+    "SessionStart": [{ "type": "command", "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py --session-start", "timeout": 5 }],
+    "PreToolUse": [{ "matcher": "call_mcp_tool|read_file|write_file|edit_file", "hooks": [{ "type": "command", "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py", "timeout": 5 }] }]
+  }
+}"#;
+        assert!(matches!(
+            plan_antigravity_hook_merge(
+                Some(tilde_agy.as_bytes()),
+                Some(bundled_py.as_bytes()),
+                bundled_py,
+                s_cmd,
+                p_cmd
+            ),
+            ConfigMergePlan::AlreadyMatched { .. }
+        ));
+
+        // Antigravity: disabled hook or customized script -> Conflict
+        assert!(matches!(
+            plan_antigravity_hook_merge(
+                Some(tilde_agy.as_bytes()),
+                Some(b"# custom script\n"),
+                bundled_py,
+                s_cmd,
+                p_cmd
+            ),
+            ConfigMergePlan::Conflict { .. }
+        ));
     }
 }

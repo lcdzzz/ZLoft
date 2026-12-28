@@ -63,6 +63,7 @@ const emptyHits: SearchHit[] = []
 const names: Record<NewEntryKind, string> = { note: '笔记', sheet: '表格', folder: '文件夹' }
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 const sidebarWidthKey = 'zloft.sidebarWidth'
+const lastServerTabKey = 'zloft.lastServerTab'
 const minSidebarWidth = 190
 const maxSidebarWidth = 600
 const clampSidebarWidth = (width: number) => Math.min(maxSidebarWidth, Math.max(minSidebarWidth, width))
@@ -72,6 +73,16 @@ function readSidebarWidth() {
     const width = Number(stored)
     return stored && Number.isFinite(width) ? clampSidebarWidth(width) : 264
   } catch { return 264 }
+}
+function readLastServerTab(): ServerHubTab {
+  try {
+    return preference(lastServerTabKey) === 'passwords' ? 'passwords' : 'servers'
+  } catch { return 'servers' }
+}
+function saveLastServerTab(tab: ServerHubTab) {
+  try {
+    window.localStorage.setItem(lastServerTabKey, tab)
+  } catch { /* Persistence is best-effort. */ }
 }
 const isInside = (path: string, folder: string) => path === folder || path.startsWith(folder + '/')
 const allDocuments = (entries: Entry[]): Entry[] =>
@@ -179,8 +190,16 @@ export default function App() {
   const [swapSpin, triggerSwapSpin] = useTransientTrigger(220)
   const [libraryTreeOpen, setLibraryTreeOpen] = useState(true)
   const [serversTreeOpen, setServersTreeOpen] = useState(true)
+  const lastServerTabRef = useRef<ServerHubTab>(readLastServerTab())
   const [serverHubTab, setServerHubTab] = useState<ServerHubTab | null>(null)
   const [serverHubAction, setServerHubAction] = useState<{ type: 'new' } | { type: 'edit'; serverId: string } | null>(null)
+  function selectServerHubTab(tab: ServerHubTab | null) {
+    if (tab) {
+      lastServerTabRef.current = tab
+      saveLastServerTab(tab)
+    }
+    setServerHubTab(tab)
+  }
   const [agentSetupOpen, setAgentSetupOpen] = useState(false)
   const [kbPanelOpen, setKbPanelOpen] = useState(false)
   const [kbPanelAction, setKbPanelAction] = useState<'new' | null>(null)
@@ -323,14 +342,22 @@ export default function App() {
 
   useEffect(() => {
     if (!desktop) return
-    void api.current().then(async path => {
+    void (async () => {
+      const [path, recentsList] = await Promise.all([
+        api.current(),
+        api.recentLibraries().catch(() => [] as string[]),
+        refreshServerSidebarRef.current(),
+        refreshKnowledgeBases(),
+      ])
+      setRecentLibraries(recentsList)
       if (path) {
-        const [list, recentsList] = await Promise.all([refresh(), api.recentLibraries().catch(() => [] as string[])])
+        const list = await refresh()
         setRoot(path)
-        setRecentLibraries(recentsList)
         await restoreLibraryWorkspace(path, list)
+      } else {
+        selectServerHubTab(lastServerTabRef.current)
       }
-    }).catch(error => setError(explain(error))).finally(() => setInitializing(false))
+    })().catch(error => setError(explain(error))).finally(() => setInitializing(false))
   }, [])
 
   const searchQuery = query.trim()
@@ -805,7 +832,7 @@ export default function App() {
     if (session.current?.path.startsWith('@servers/') && session.current.dirty) {
       void flushAll().catch(error => setError(explain(error)))
     }
-    setServerHubTab(tab)
+    selectServerHubTab(tab)
     setServerHubAction(action)
   }
 
@@ -993,6 +1020,7 @@ export default function App() {
       } else {
         showDocument(null)
         setSelected(null)
+        if (!root && desktop) selectServerHubTab(lastServerTabRef.current)
       }
     }, true)
   }
@@ -1075,6 +1103,8 @@ export default function App() {
       setModal(null)
       setMenu(null)
       if (path === root) return
+      selectServerHubTab(null)
+      setServerHubAction(null)
       showDocument(null)
       setRoot(path)
       setSelected(null)
@@ -1145,7 +1175,7 @@ export default function App() {
       changeFocusMode(false)
       return
     }
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || !root) return
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return
     const step = zoomKey(event)
     const active = session.current
     if (step !== undefined && active) {
@@ -1158,26 +1188,27 @@ export default function App() {
       }
     }
     const key = event.key.toLowerCase()
-    if (key === 'n' && !event.shiftKey) {
+    if (key === 'n' && !event.shiftKey && root) {
       event.preventDefault()
       prompt({ type: 'create', kind: 'note' })
-    } else if (key === 'n' && event.shiftKey) {
+    } else if (key === 'n' && event.shiftKey && root) {
       event.preventDefault()
       create('note')
     } else if (key === 'j' && event.shiftKey && active && documentKind(active.path) !== 'file') {
       event.preventDefault()
       changeFocusMode(!focusMode)
-    } else if (key === 'f' && event.shiftKey) {
+    } else if (key === 'f' && event.shiftKey && root) {
       event.preventDefault()
       setFocusMode(false)
       setSideVisible(true)
       requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() })
-    } else if (key === 'o' && !event.shiftKey && root) {
+    } else if (key === 'o' && !event.shiftKey) {
       event.preventDefault()
-      toggleWorkspaceMenu()
+      if (root) toggleWorkspaceMenu()
+      else if (desktop) void pickLibrary()
     } else if ((key === 'o' && event.shiftKey) || (key === 'p' && !event.shiftKey)) {
       event.preventDefault()
-      prompt({ type: 'quick', initialQuery: '' })
+      prompt({ type: 'quick', initialQuery: root ? '' : '>' })
     } else if (key === 'p' && event.shiftKey) {
       event.preventDefault()
       prompt({ type: 'quick', initialQuery: '>' })
@@ -1190,7 +1221,7 @@ export default function App() {
     } else if (event.key === ']' && !event.shiftKey) {
       event.preventDefault()
       navigateHistory(1)
-    } else if (key === 's' && !event.shiftKey) {
+    } else if (key === 's' && !event.shiftKey && active) {
       event.preventDefault()
       if (commitSheetField()) focusEditor()
       void flushAll().then(() => { setError(''); showToast('已保存') }).catch(error => setError(explain(error)))
@@ -1259,14 +1290,17 @@ export default function App() {
       setPinned(items => items.map(path => remapPath(path, entry.path, target)))
       setNavHistory(items => items.map(path => remapPath(path, entry.path, target)))
       if (old && isInside(old.path, entry.path)) {
-        await refresh()
+        if (root) await refresh()
         await load(target + old.path.slice(entry.path.length), false)
       } else {
         if (selected && isInside(selected.path, entry.path)) {
           const path = target + selected.path.slice(entry.path.length)
           setSelected({ ...selected, path, name: nameOf(path), kind: selected.kind === 'folder' ? 'folder' : documentKind(path) })
         }
-        await refresh()
+        if (root) await refresh()
+      }
+      if (entry.path.startsWith('@servers/') || target.startsWith('@servers/')) {
+        await refreshServerSidebar()
       }
       if (oldSplit && isInside(oldSplit.path, entry.path)) {
         const { doc } = await readSession(target + oldSplit.path.slice(entry.path.length))
@@ -1316,23 +1350,31 @@ export default function App() {
       if (splitSession.current && isInside(splitSession.current.path, entry.path)) clearSplitState()
       if (session.current && isInside(session.current.path, entry.path)) {
         if (remainingTabs.length > 0) await load(remainingTabs[remainingTabs.length - 1], false)
-        else showDocument(null)
+        else {
+          showDocument(null)
+          if (!root && desktop) selectServerHubTab(lastServerTabRef.current)
+        }
       }
       if (selected && isInside(selected.path, entry.path)) setSelected(null)
-      await refresh()
+      if (root) await refresh()
+      if (entry.path.startsWith('@servers/')) await refreshServerSidebar()
       setModal(null)
-      showToast(`已移到回收站「${entry.name}」`, '撤销', () => {
-        void run(async () => {
-          const items = await api.listTrash()
-          const match = items.find(item => item.path === entry.path) ?? items[0]
-          if (!match) return
-          const restored = await api.restoreTrash(match.id)
-          await refresh()
-          reveal(restored)
-          if (entry.kind !== 'folder') await load(restored)
-          showToast(`已恢复「${nameOf(restored)}」`)
-        }, true)
-      })
+      if (root && !entry.path.startsWith('@servers/')) {
+        showToast(`已移到回收站「${entry.name}」`, '撤销', () => {
+          void run(async () => {
+            const items = await api.listTrash()
+            const match = items.find(item => item.path === entry.path) ?? items[0]
+            if (!match) return
+            const restored = await api.restoreTrash(match.id)
+            await refresh()
+            reveal(restored)
+            if (entry.kind !== 'folder') await load(restored)
+            showToast(`已恢复「${nameOf(restored)}」`)
+          }, true)
+        })
+      } else {
+        showToast(`已移到回收站「${entry.name}」`)
+      }
     }, true)
   }
 
@@ -1520,28 +1562,390 @@ export default function App() {
   const validRecents = recents.filter(item => documentSet.has(item.path))
 
   const paletteCommands: PaletteCommand[] = useMemo(() => [
-    { id: 'quick-note', label: '一键新建未命名笔记 (.txt)', detail: '立即在当前目录创建默认纯文本笔记', shortcut: shortcut('⌘⇧N'), icon: <Sparkles size={15} />, run: () => create('note', undefined, 'txt') },
-    { id: 'quick-md', label: '一键新建 Markdown 笔记 (.md)', detail: '立即在当前目录创建未命名 Markdown', icon: <FileText size={15} />, run: () => create('note', undefined, 'md') },
-    { id: 'new-file', label: '新建笔记（自选格式）', detail: '默认 .txt，可选 Markdown、Excel 与代码', shortcut: shortcut('⌘N'), icon: <FilePlus2 size={15} />, run: () => prompt({ type: 'create', kind: 'note' }) },
-    { id: 'new-sheet', label: '新建 Excel 表格', detail: '创建 .xlsx 电子表格', icon: <FileSpreadsheet size={15} />, run: () => prompt({ type: 'create', kind: 'sheet' }) },
-    { id: 'new-folder', label: '新建文件夹', detail: '在当前目录创建子目录', icon: <FolderPlus size={15} />, run: () => prompt({ type: 'create', kind: 'folder' }) },
-    { id: 'search', label: '全文搜索笔记库', detail: '搜索文件名、正文、表格与 PDF', shortcut: shortcut('⌘⇧F'), icon: <Search size={15} />, run: () => { setFocusMode(false); setSideVisible(true); requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() }) } },
+    { id: 'quick-note', label: '一键新建未命名笔记 (.txt)', detail: '立即在当前目录创建默认纯文本笔记', shortcut: shortcut('⌘⇧N'), icon: <Sparkles size={15} />, disabled: !root, run: () => create('note', undefined, 'txt') },
+    { id: 'quick-md', label: '一键新建 Markdown 笔记 (.md)', detail: '立即在当前目录创建未命名 Markdown', icon: <FileText size={15} />, disabled: !root, run: () => create('note', undefined, 'md') },
+    { id: 'new-file', label: '新建笔记（自选格式）', detail: '默认 .txt，可选 Markdown、Excel 与代码', shortcut: shortcut('⌘N'), icon: <FilePlus2 size={15} />, disabled: !root, run: () => prompt({ type: 'create', kind: 'note' }) },
+    { id: 'new-sheet', label: '新建 Excel 表格', detail: '创建 .xlsx 电子表格', icon: <FileSpreadsheet size={15} />, disabled: !root, run: () => prompt({ type: 'create', kind: 'sheet' }) },
+    { id: 'new-folder', label: '新建文件夹', detail: '在当前目录创建子目录', icon: <FolderPlus size={15} />, disabled: !root, run: () => prompt({ type: 'create', kind: 'folder' }) },
+    { id: 'search', label: '全文搜索笔记库', detail: '搜索文件名、正文、表格与 PDF', shortcut: shortcut('⌘⇧F'), icon: <Search size={15} />, disabled: !root, run: () => { setFocusMode(false); setSideVisible(true); requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() }) } },
     { id: 'focus', label: focusMode ? '退出专注模式' : '进入专注模式', detail: '隐藏界面干扰，沉浸写作', shortcut: shortcut('⌘⇧J'), icon: focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />, disabled: !document || openKind === 'file', run: () => changeFocusMode(!focusMode) },
     { id: 'sidebar', label: sideVisible ? '隐藏侧边栏' : '显示侧边栏', shortcut: shortcut('⌘⇧L'), icon: <PanelLeft size={15} />, run: () => setSideVisible(v => !v) },
-    { id: 'pin', label: isCurrentPinned ? '取消收藏当前文件' : '收藏当前文件', icon: <Star size={15} />, disabled: !document, run: () => { if (document) togglePin(document.path) } },
+    { id: 'pin', label: isCurrentPinned ? '取消收藏当前文件' : '收藏当前文件', icon: <Star size={15} />, disabled: !document || !root || document.path.startsWith('@servers/'), run: () => { if (document) togglePin(document.path) } },
     { id: 'wrap', label: wrap ? '关闭自动换行' : '开启自动换行', icon: <WrapText size={15} />, run: () => setWrap(v => !v) },
     { id: 'zoom-reset', label: '恢复默认显示比例 (100%)', shortcut: shortcut('⌘0'), icon: <Maximize2 size={15} />, run: () => { setTextZoom(100); setMediaZoom(100) } },
     { id: 'theme-toggle', label: theme === 'obsidian' ? '切换为云白主题' : '切换为深空主题', detail: `当前：${themes[theme]}`, icon: theme === 'obsidian' ? <Sun size={15} /> : <Moon size={15} />, run: () => setTheme(current => current === 'obsidian' ? 'cloud' : 'obsidian') },
     { id: 'theme', label: '外观与季节氛围设置', detail: `当前：${themes[theme]} · ${seasons[season]}`, icon: <Palette size={15} />, run: () => prompt({ type: 'theme' }) },
     { id: 'history', label: '查看当前文件历史版本', icon: <History size={15} />, disabled: !editableOpen, run: () => showHistory() },
-    { id: 'libraries', label: '切换工作区', detail: root ?? undefined, shortcut: shortcut('⌘O'), icon: <Folders size={15} />, run: () => toggleWorkspaceMenu() },
-    { id: 'knowledge-bases', label: '配置知识库', detail: '管理多个知识库目录、ID 与 Git 状态', icon: <Database size={15} />, run: () => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) } },
-    { id: 'server-hub', label: '打开服务器工作台', detail: `独立管理全局服务器清单（${isWindows ? '%USERPROFILE%\\.zloft\\servers' : '~/.zloft/servers'}）与连接测试`, icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') } },
-    { id: 'password-book', label: '打开本地密码簿', detail: `独立管理本机服务器账号密码（${isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json'}）`, icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') } },
+    { id: 'libraries', label: root ? '切换工作区' : '选择笔记库文件夹', detail: root ?? '打开本地文件夹作为知识库', shortcut: shortcut('⌘O'), icon: <Folders size={15} />, disabled: !desktop, run: () => { if (root) toggleWorkspaceMenu(); else void pickLibrary() } },
+    { id: 'knowledge-bases', label: '配置知识库', detail: '管理多个知识库目录、ID 与 Git 状态', icon: <Database size={15} />, disabled: !desktop, run: () => { setFocusMode(false); selectServerHubTab(null); setKbPanelOpen(true) } },
+    { id: 'server-hub', label: '打开服务器工作台', detail: `独立管理全局服务器清单（${isWindows ? '%USERPROFILE%\\.zloft\\servers' : '~/.zloft/servers'}）与连接测试`, icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('servers') } },
+    { id: 'password-book', label: '打开本地密码簿', detail: `独立管理本机服务器账号密码（${isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json'}）`, icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('passwords') } },
     { id: 'agent-setup', label: '接入 AI 助手（Codex / Antigravity / WorkBuddy）', detail: '自检 Node.js 与内置 SSH MCP，一键安全写入桌面端配置与通用技能', icon: <Bot size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setAgentSetupOpen(true) } },
-    { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, run: () => showTrash() },
+    { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, disabled: !root, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
   ], [focusMode, document, openKind, sideVisible, isCurrentPinned, wrap, theme, season, editableOpen, root])
+
+  const visibleKnowledgeBases = useMemo(() => knowledgeBases.filter(kb => !kb.hidden), [knowledgeBases])
+  const sidebarKnowledgeBases = useMemo(() => {
+    if (knowledgeBases.length > 0) return visibleKnowledgeBases
+    if (!root) return []
+    return [{
+      id: nameOf(root) || 'kb',
+      name: nameOf(root) || '默认知识库',
+      path: root,
+      hidden: false,
+      exists: true,
+      hasGit: false,
+      githubInitialized: false,
+      gitBranch: null,
+      githubRepo: null,
+      hasRemoteTracking: false,
+      statusKind: 'warn' as const,
+      statusText: '',
+      isActive: true,
+    }]
+  }, [knowledgeBases, visibleKnowledgeBases, root])
+
+  const knowledgeBaseSidebarSection = (
+    <div className={root ? undefined : 'workspace-sibling-group'}>
+      <div className={`root-row${kbPanelOpen ? ' is-active-root' : ''}`}>
+        <button
+          type="button"
+          className="root-caret icon-button"
+          aria-label={libraryTreeOpen ? '折叠知识库' : '展开知识库'}
+          onClick={() => setLibraryTreeOpen(v => !v)}
+        >
+          <ChevronRight size={13} className="chevron-icon" data-open={libraryTreeOpen ? 'true' : undefined} />
+        </button>
+        <button
+          type="button"
+          className={kbPanelOpen || (root && !selected && !serverHubTab) ? 'root-label current' : 'root-label'}
+          title="点击打开知识库配置管理"
+          onClick={() => { setFocusMode(false); selectServerHubTab(null); setKbPanelOpen(true) }}
+        >
+          <BookOpen size={14} />
+          <span>知识库</span>
+          {visibleKnowledgeBases.length > 0 && (
+            <span
+              className="root-badge"
+              title={
+                knowledgeBases.some(kb => kb.hidden)
+                  ? `显示 ${visibleKnowledgeBases.length} 个，已隐藏 ${knowledgeBases.filter(kb => kb.hidden).length} 个`
+                  : undefined
+              }
+            >
+              {visibleKnowledgeBases.length}
+            </span>
+          )}
+        </button>
+        <div className="root-actions">
+          <button
+            type="button"
+            className="icon-button"
+            title="添加知识库"
+            aria-label="添加知识库"
+            onClick={() => { setFocusMode(false); selectServerHubTab(null); setKbPanelOpen(true); setKbPanelAction('new') }}
+          >
+            <Plus size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="知识库配置"
+            aria-label="知识库配置"
+            onClick={() => { setFocusMode(false); selectServerHubTab(null); setKbPanelOpen(true) }}
+          >
+            <Settings2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="刷新全部知识库"
+            aria-label="刷新全部知识库"
+            onClick={() => {
+              triggerKbRefreshSpin()
+              void run(async () => {
+                setKbEntriesMap({})
+                await Promise.all([root ? refresh() : Promise.resolve([]), refreshKnowledgeBases()])
+                showToast('知识库目录已刷新')
+              })
+            }}
+          >
+            <RefreshCw size={13} className={kbRefreshSpin ? 'motion-spin-once' : undefined} />
+          </button>
+        </div>
+      </div>
+      {libraryTreeOpen && (
+        <div className="kb-tree-list">
+          {knowledgeBases.length > 0 && knowledgeBases.every(kb => kb.hidden) ? (
+            <button
+              type="button"
+              className="sh-tree-empty-btn"
+              onClick={() => { setFocusMode(false); selectServerHubTab(null); setKbPanelOpen(true) }}
+            >
+              所有知识库已隐藏，点击配置恢复显示…
+            </button>
+          ) : sidebarKnowledgeBases.length === 0 ? (
+            <button
+              type="button"
+              className="sh-tree-empty-btn"
+              disabled={busy}
+              onClick={() => void pickLibrary()}
+            >
+              <FolderOpen size={12} /> 选择知识库文件夹…
+            </button>
+          ) : sidebarKnowledgeBases.map(kb => {
+            const isKbExpanded = expandedKbs.has(kb.id)
+            const isCurrent = kb.path === root
+            return (
+              <div key={kb.id} className="kb-node-group">
+                <div
+                  className={`kb-node-row${isCurrent && drop === '' ? ' is-drop' : ''}${isCurrent && !selected && !serverHubTab && !kbPanelOpen ? ' is-active-kb' : ''}`}
+                  onContextMenu={isCurrent ? openRootContextMenu : event => event.stopPropagation()}
+                  onDragOver={event => {
+                    if (isCurrent && dragged) { event.preventDefault(); setDrop('') }
+                  }}
+                  onDragLeave={event => {
+                    if (isCurrent && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) setDrop(null)
+                  }}
+                  onDrop={event => { if (isCurrent) move(event, '') }}
+                >
+                  <button
+                    type="button"
+                    className="root-caret icon-button"
+                    aria-label={isKbExpanded ? `折叠 ${kb.name}` : `展开 ${kb.name}`}
+                    onClick={() => void toggleKbNode(kb)}
+                  >
+                    <ChevronRight size={13} className="chevron-icon" data-open={isKbExpanded ? 'true' : undefined} />
+                  </button>
+                  <button
+                    type="button"
+                    className="kb-node-label"
+                    title={`${kb.name}[${kb.id}]  ${kb.path}${kb.statusText ? ` · ${kb.statusText}` : ''}`}
+                    onClick={() => {
+                      if (isCurrent) {
+                        setSelected(null)
+                        setMenu(null)
+                        void toggleKbNode(kb)
+                      } else if (kb.exists) {
+                        void pickLibrary(kb.path).then(() => {
+                          setExpandedKbs(prev => new Set([...prev, kb.id]))
+                        })
+                      }
+                    }}
+                  >
+                    <Database size={14} className="kb-node-icon" />
+                    <span className="kb-node-title">
+                      <strong>{kb.name}</strong>
+                      <span className="kb-node-id">[{kb.id}]</span>
+                    </span>
+                    <span className="kb-node-path">{kb.path}</span>
+                  </button>
+                  {isCurrent && (
+                    <div className="root-actions">
+                      {document && <button className="icon-button" title="定位当前文件" aria-label="定位当前文件" onClick={() => { setLibraryTreeOpen(true); setExpandedKbs(prev => new Set([...prev, kb.id])); revealActiveInTree() }}><Crosshair size={12} /></button>}
+                      {expanded.size > 0 && <button className="icon-button" title="折叠全部文件夹" aria-label="折叠全部文件夹" onClick={() => setExpanded(new Set())}><FolderMinus size={12} /></button>}
+                    </div>
+                  )}
+                </div>
+                {isKbExpanded && (
+                  <div className="tree kb-node-children">
+                    {!kb.exists ? (
+                      <p className="kb-node-empty">目录不存在：{kb.path}</p>
+                    ) : isCurrent ? (
+                      entries.length ? tree(entries) : <p className="kb-node-empty">此知识库暂无笔记，点右上角 + 开始写作</p>
+                    ) : kbEntriesMap[kb.path] ? (
+                      kbEntriesMap[kb.path].length ? renderExternalKbTree(kb, kbEntriesMap[kb.path]) : <p className="kb-node-empty">此知识库为空</p>
+                    ) : (
+                      <p className="kb-node-empty">正在读取目录…</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+
+  const serverHubSidebarSection = desktop ? (
+    <div className={`workspace-sibling-group${root ? '' : ' is-first'}`} onContextMenu={event => event.stopPropagation()}>
+      <div className={`root-row${serverHubTab === 'servers' ? ' is-active-root' : ''}`}>
+        <button
+          type="button"
+          className="root-caret icon-button"
+          aria-label={serversTreeOpen ? '折叠服务器' : '展开服务器'}
+          onClick={() => setServersTreeOpen(v => !v)}
+        >
+          <ChevronRight size={13} className="chevron-icon" data-open={serversTreeOpen ? 'true' : undefined} />
+        </button>
+        <button
+          type="button"
+          className={'root-label' + (serverHubTab === 'servers' ? ' current' : '')}
+          title="打开服务器配置管理面板"
+          onClick={() => openServerHub('servers')}
+        >
+          <Server size={14} />
+          <span>服务器</span>
+          {sidebarServers.length > 0 && <span className="root-badge">{sidebarServers.length}</span>}
+          {(serverIssues.length > 0 || serverLoadError) && (
+            <span
+              className="root-badge root-badge-warn"
+              title={serverLoadError || `发现 ${serverIssues.length} 个格式异常的服务器清单`}
+            >
+              !
+            </span>
+          )}
+        </button>
+        <div className="root-actions">
+          <button
+            type="button"
+            className="icon-button"
+            title="新增服务器"
+            aria-label="新增服务器"
+            onClick={() => openServerHub('servers', { type: 'new' })}
+          >
+            <Plus size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="刷新服务器列表"
+            aria-label="刷新服务器列表"
+            onClick={() => {
+              triggerSrvRefreshSpin()
+              void refreshServerSidebar().then(ok => {
+                showToast(ok ? '服务器列表已刷新' : '刷新服务器列表失败，请检查告警提示')
+              })
+            }}
+          >
+            <RefreshCw size={13} className={srvRefreshSpin ? 'motion-spin-once' : undefined} />
+          </button>
+        </div>
+      </div>
+
+      {serversTreeOpen && (
+        <div className="tree sh-tree-children">
+          {serverLoadError && (
+            <button
+              type="button"
+              className="sh-tree-error-btn"
+              title={serverLoadError}
+              onClick={() => void refreshServerSidebar()}
+            >
+              <AlertTriangle size={12} />
+              <span>读取服务器失败（点击重试）</span>
+            </button>
+          )}
+          {sidebarServers.length === 0 && serverIssues.length === 0 && !serverLoadError ? (
+            <button
+              type="button"
+              className="sh-tree-empty-btn"
+              onClick={() => openServerHub('servers', { type: 'new' })}
+            >
+              <Plus size={12} /> 添加第一台服务器…
+            </button>
+          ) : (
+            <>
+              {sidebarServers.map(item => (
+                <div
+                  key={item.id}
+                  className={'tree-row sh-tree-row' + (!serverHubTab && !kbPanelOpen && document?.path === item.manifestPath ? ' is-open is-selected' : '')}
+                  style={{ paddingLeft: 20 }}
+                >
+                  <button
+                    type="button"
+                    className="tree-label"
+                    title={`${item.name} [${item.id}] · ${formatEnvLabel(item.env)} · ${item.username}@${item.host}:${item.port}${!item.hasCredential ? '（本机未配置密码）' : ''}`}
+                    onClick={() => open(item.manifestPath)}
+                  >
+                    <span className={`sh-env-dot is-${envTone(item.env)}`} title={formatEnvLabel(item.env)} />
+                    <span className="sh-tree-name">{item.name}</span>
+                    {!item.hasCredential && <span className="sh-tree-warn" title="本机密码簿未配置密码">!</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button row-menu"
+                    title="编辑服务器配置"
+                    aria-label={`编辑 ${item.name}`}
+                    onClick={() => openServerHub('servers', { type: 'edit', serverId: item.id })}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              ))}
+              {serverIssues.map(issue => (
+                <div
+                  key={issue.manifestPath}
+                  className={'tree-row sh-tree-row sh-tree-issue-row' + (!serverHubTab && !kbPanelOpen && document?.path === issue.manifestPath ? ' is-open is-selected' : '')}
+                  style={{ paddingLeft: 20 }}
+                >
+                  <button
+                    type="button"
+                    className="tree-label"
+                    title={`清单格式异常：${issue.reason}（点击打开修复）`}
+                    onClick={() => open(issue.manifestPath)}
+                  >
+                    <AlertTriangle size={13} className="sh-tree-issue-icon" />
+                    <span className="sh-tree-name">{issue.fileName}</span>
+                    <span className="sh-tree-warn" title={issue.reason}>异常</span>
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+
+      <div className={`root-row sh-pw-root-row${serverHubTab === 'passwords' ? ' is-active-root' : ''}`}>
+        <span className="root-caret-spacer" aria-hidden="true" />
+        <button
+          type="button"
+          className={'root-label' + (serverHubTab === 'passwords' ? ' current' : '')}
+          title="打开独立本地密码簿（~/.zloft/password-book.local.json，与知识库无关）"
+          onClick={() => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('passwords') }}
+        >
+          <KeyRound size={14} />
+          <span>密码簿</span>
+          {passwordBookCount > 0 && <span className="root-badge">{passwordBookCount}</span>}
+        </button>
+        <span className="root-local-tag" title="独立存储于 ~/.zloft/，与知识库解耦">独立</span>
+      </div>
+    </div>
+  ) : null
+
+  const renderServerHubPanel = (activeTab: ServerHubTab) => (
+    <ServerHubPanel
+      initialTab={activeTab}
+      initialAction={serverHubAction}
+      canClose={Boolean(root || document)}
+      onTabChange={nextTab => selectServerHubTab(nextTab)}
+      onSelectLibrary={!root ? () => void pickLibrary() : undefined}
+      onActionHandled={() => setServerHubAction(null)}
+      onClose={() => { selectServerHubTab(null); setServerHubAction(null) }}
+      onOpenManifest={manifestPath => open(manifestPath)}
+      onOpenAgentSetup={() => setAgentSetupOpen(true)}
+      onLibraryMutated={async () => {
+        if (root) await refresh()
+        await refreshServerSidebar()
+        const active = session.current
+        if (active && active.path.startsWith('@servers/') && !active.dirty) {
+          try {
+            const { doc } = await readSession(active.path)
+            showDocument(doc)
+          } catch {
+            if (!root) {
+              showDocument(null)
+              setSelected(null)
+              setOpenTabs(tabs => tabs.filter(t => t !== active.path))
+            }
+          }
+        }
+      }}
+      onToast={showToast}
+    />
+  )
 
   return (
     <div className="app-shell" data-focus-mode={focusMode ? 'on' : undefined} onClick={event => {
@@ -1641,10 +2045,12 @@ export default function App() {
                 </div>}
               </div>
             </div>
-            <div className="sidebar-scroll" onContextMenu={event => {
-              if (!query.trim() && sideMode === 'tree') openRootContextMenu(event)
+          </>}
+          {(root || desktop) && (
+            <div className={`sidebar-scroll${root ? '' : ' is-standalone'}`} onContextMenu={event => {
+              if (root && !query.trim() && sideMode === 'tree') openRootContextMenu(event)
             }}>
-              {query.trim() ? (
+              {root && query.trim() ? (
                 <div className="search-results" id="library-results" role="listbox" aria-label="搜索结果" aria-busy={searching}>
                   {hits.map((hit, index) => (
                     <button key={hit.path} id={`search-hit-${index}`} role="option"
@@ -1655,7 +2061,7 @@ export default function App() {
                   ))}
                   {searching ? <p className="side-empty" role="status">正在搜索正文…</p> : !hits.length && <p className="side-empty">没有匹配的结果</p>}
                 </div>
-              ) : sideMode === 'outline' ? (
+              ) : root && sideMode === 'outline' ? (
                 <div className="outline motion-view-enter">{headings.length ? headings.map(heading => (
                   <button key={heading.id} className={heading.level === 1 ? 'outline-level-1' : undefined}
                     style={{ paddingLeft: 10 + (heading.level - 1) * 12 }} onClick={() =>
@@ -1663,7 +2069,7 @@ export default function App() {
                     }>{heading.text}</button>
                 )) : <p className="side-empty">当前笔记还没有标题。输入 # 即可自动生成文档大纲。</p>}</div>
               ) : <>
-                {validPinned.length > 0 && (
+                {root && validPinned.length > 0 && (
                   <div className="pinned-section">
                     <div className="section-heading"><Star size={12} fill="currentColor" /> 已收藏</div>
                     <div className="tree">
@@ -1682,321 +2088,25 @@ export default function App() {
                     </div>
                   </div>
                 )}
-                <div className={`root-row${kbPanelOpen ? ' is-active-root' : ''}`}>
-                  <button
-                    type="button"
-                    className="root-caret icon-button"
-                    aria-label={libraryTreeOpen ? '折叠知识库' : '展开知识库'}
-                    onClick={() => setLibraryTreeOpen(v => !v)}
-                  >
-                    <ChevronRight size={13} className="chevron-icon" data-open={libraryTreeOpen ? 'true' : undefined} />
-                  </button>
-                  <button
-                    type="button"
-                    className={kbPanelOpen || (!selected && !serverHubTab) ? 'root-label current' : 'root-label'}
-                    title="点击打开知识库配置管理"
-                    onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
-                  >
-                    <BookOpen size={14} />
-                    <span>知识库</span>
-                    {knowledgeBases.filter(kb => !kb.hidden).length > 0 && (
-                      <span
-                        className="root-badge"
-                        title={
-                          knowledgeBases.some(kb => kb.hidden)
-                            ? `显示 ${knowledgeBases.filter(kb => !kb.hidden).length} 个，已隐藏 ${knowledgeBases.filter(kb => kb.hidden).length} 个`
-                            : undefined
-                        }
-                      >
-                        {knowledgeBases.filter(kb => !kb.hidden).length}
-                      </span>
-                    )}
-                  </button>
-                  <div className="root-actions">
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="添加知识库"
-                      aria-label="添加知识库"
-                      onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true); setKbPanelAction('new') }}
-                    >
-                      <Plus size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="知识库配置"
-                      aria-label="知识库配置"
-                      onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
-                    >
-                      <Settings2 size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="刷新全部知识库"
-                      aria-label="刷新全部知识库"
-                      onClick={() => {
-                        triggerKbRefreshSpin()
-                        void run(async () => {
-                          setKbEntriesMap({})
-                          await Promise.all([refresh(), refreshKnowledgeBases()])
-                          showToast('知识库目录已刷新')
-                        })
-                      }}
-                    >
-                      <RefreshCw size={13} className={kbRefreshSpin ? 'motion-spin-once' : undefined} />
-                    </button>
-                  </div>
-                </div>
-                {libraryTreeOpen && (
-                  <div className="kb-tree-list">
-                    {knowledgeBases.length > 0 && knowledgeBases.every(kb => kb.hidden) ? (
-                      <button
-                        type="button"
-                        className="sh-tree-empty-btn"
-                        onClick={() => { setFocusMode(false); setServerHubTab(null); setKbPanelOpen(true) }}
-                      >
-                        所有知识库已隐藏，点击配置恢复显示…
-                      </button>
-                    ) : (knowledgeBases.length > 0 ? knowledgeBases.filter(kb => !kb.hidden) : [{
-                      id: nameOf(root) || 'kb',
-                      name: nameOf(root) || '默认知识库',
-                      path: root,
-                      hidden: false,
-                      exists: true,
-                      hasGit: false,
-                      githubInitialized: false,
-                      gitBranch: null,
-                      githubRepo: null,
-                      hasRemoteTracking: false,
-                      statusKind: 'warn' as const,
-                      statusText: '',
-                      isActive: true,
-                    }]).map(kb => {
-                      const isKbExpanded = expandedKbs.has(kb.id)
-                      const isCurrent = kb.path === root
-                      return (
-                        <div key={kb.id} className="kb-node-group">
-                          <div
-                            className={`kb-node-row${isCurrent && drop === '' ? ' is-drop' : ''}${isCurrent && !selected && !serverHubTab && !kbPanelOpen ? ' is-active-kb' : ''}`}
-                            onContextMenu={isCurrent ? openRootContextMenu : event => event.stopPropagation()}
-                            onDragOver={event => {
-                              if (isCurrent && dragged) { event.preventDefault(); setDrop('') }
-                            }}
-                            onDragLeave={event => {
-                              if (isCurrent && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) setDrop(null)
-                            }}
-                            onDrop={event => { if (isCurrent) move(event, '') }}
-                          >
-                            <button
-                              type="button"
-                              className="root-caret icon-button"
-                              aria-label={isKbExpanded ? `折叠 ${kb.name}` : `展开 ${kb.name}`}
-                              onClick={() => void toggleKbNode(kb)}
-                            >
-                              <ChevronRight size={13} className="chevron-icon" data-open={isKbExpanded ? 'true' : undefined} />
-                            </button>
-                            <button
-                              type="button"
-                              className="kb-node-label"
-                              title={`${kb.name}[${kb.id}]  ${kb.path}${kb.statusText ? ` · ${kb.statusText}` : ''}`}
-                              onClick={() => {
-                                if (isCurrent) {
-                                  setSelected(null)
-                                  setMenu(null)
-                                  void toggleKbNode(kb)
-                                } else if (kb.exists) {
-                                  void pickLibrary(kb.path).then(() => {
-                                    setExpandedKbs(prev => new Set([...prev, kb.id]))
-                                  })
-                                }
-                              }}
-                            >
-                              <Database size={14} className="kb-node-icon" />
-                              <span className="kb-node-title">
-                                <strong>{kb.name}</strong>
-                                <span className="kb-node-id">[{kb.id}]</span>
-                              </span>
-                              <span className="kb-node-path">{kb.path}</span>
-                            </button>
-                            {isCurrent && (
-                              <div className="root-actions">
-                                {document && <button className="icon-button" title="定位当前文件" aria-label="定位当前文件" onClick={() => { setLibraryTreeOpen(true); setExpandedKbs(prev => new Set([...prev, kb.id])); revealActiveInTree() }}><Crosshair size={12} /></button>}
-                                {expanded.size > 0 && <button className="icon-button" title="折叠全部文件夹" aria-label="折叠全部文件夹" onClick={() => setExpanded(new Set())}><FolderMinus size={12} /></button>}
-                              </div>
-                            )}
-                          </div>
-                          {isKbExpanded && (
-                            <div className="tree kb-node-children">
-                              {!kb.exists ? (
-                                <p className="kb-node-empty">目录不存在：{kb.path}</p>
-                              ) : isCurrent ? (
-                                entries.length ? tree(entries) : <p className="kb-node-empty">此知识库暂无笔记，点右上角 + 开始写作</p>
-                              ) : kbEntriesMap[kb.path] ? (
-                                kbEntriesMap[kb.path].length ? renderExternalKbTree(kb, kbEntriesMap[kb.path]) : <p className="kb-node-empty">此知识库为空</p>
-                              ) : (
-                                <p className="kb-node-empty">正在读取目录…</p>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
+                {root ? (
+                  <>
+                    {knowledgeBaseSidebarSection}
+                    {serverHubSidebarSection}
+                  </>
+                ) : (
+                  <>
+                    {serverHubSidebarSection}
+                    {knowledgeBaseSidebarSection}
+                  </>
                 )}
-
-                <div className="workspace-sibling-group" onContextMenu={event => event.stopPropagation()}>
-                  <div className={`root-row${serverHubTab === 'servers' ? ' is-active-root' : ''}`}>
-                    <button
-                      type="button"
-                      className="root-caret icon-button"
-                      aria-label={serversTreeOpen ? '折叠服务器' : '展开服务器'}
-                      onClick={() => setServersTreeOpen(v => !v)}
-                    >
-                      <ChevronRight size={13} className="chevron-icon" data-open={serversTreeOpen ? 'true' : undefined} />
-                    </button>
-                    <button
-                      type="button"
-                      className={'root-label' + (serverHubTab === 'servers' ? ' current' : '')}
-                      title="打开服务器配置管理面板"
-                      onClick={() => openServerHub('servers')}
-                    >
-                      <Server size={14} />
-                      <span>服务器</span>
-                      {sidebarServers.length > 0 && <span className="root-badge">{sidebarServers.length}</span>}
-                      {(serverIssues.length > 0 || serverLoadError) && (
-                        <span
-                          className="root-badge root-badge-warn"
-                          title={serverLoadError || `发现 ${serverIssues.length} 个格式异常的服务器清单`}
-                        >
-                          !
-                        </span>
-                      )}
-                    </button>
-                    <div className="root-actions">
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="新增服务器"
-                        aria-label="新增服务器"
-                        onClick={() => openServerHub('servers', { type: 'new' })}
-                      >
-                        <Plus size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="刷新服务器列表"
-                        aria-label="刷新服务器列表"
-                        onClick={() => {
-                          triggerSrvRefreshSpin()
-                          void refreshServerSidebar().then(ok => {
-                            showToast(ok ? '服务器列表已刷新' : '刷新服务器列表失败，请检查告警提示')
-                          })
-                        }}
-                      >
-                        <RefreshCw size={13} className={srvRefreshSpin ? 'motion-spin-once' : undefined} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {serversTreeOpen && (
-                    <div className="tree sh-tree-children">
-                      {serverLoadError && (
-                        <button
-                          type="button"
-                          className="sh-tree-error-btn"
-                          title={serverLoadError}
-                          onClick={() => void refreshServerSidebar()}
-                        >
-                          <AlertTriangle size={12} />
-                          <span>读取服务器失败（点击重试）</span>
-                        </button>
-                      )}
-                      {sidebarServers.length === 0 && serverIssues.length === 0 && !serverLoadError ? (
-                        <button
-                          type="button"
-                          className="sh-tree-empty-btn"
-                          onClick={() => openServerHub('servers', { type: 'new' })}
-                        >
-                          <Plus size={12} /> 添加第一台服务器…
-                        </button>
-                      ) : (
-                        <>
-                          {sidebarServers.map(item => (
-                            <div
-                              key={item.id}
-                              className={'tree-row sh-tree-row' + (!serverHubTab && !kbPanelOpen && document?.path === item.manifestPath ? ' is-open is-selected' : '')}
-                              style={{ paddingLeft: 20 }}
-                            >
-                              <button
-                                type="button"
-                                className="tree-label"
-                                title={`${item.name} [${item.id}] · ${formatEnvLabel(item.env)} · ${item.username}@${item.host}:${item.port}${!item.hasCredential ? '（本机未配置密码）' : ''}`}
-                                onClick={() => open(item.manifestPath)}
-                              >
-                                <span className={`sh-env-dot is-${envTone(item.env)}`} title={formatEnvLabel(item.env)} />
-                                <span className="sh-tree-name">{item.name}</span>
-                                {!item.hasCredential && <span className="sh-tree-warn" title="本机密码簿未配置密码">!</span>}
-                              </button>
-                              <button
-                                type="button"
-                                className="icon-button row-menu"
-                                title="编辑服务器配置"
-                                aria-label={`编辑 ${item.name}`}
-                                onClick={() => openServerHub('servers', { type: 'edit', serverId: item.id })}
-                              >
-                                <Pencil size={12} />
-                              </button>
-                            </div>
-                          ))}
-                          {serverIssues.map(issue => (
-                            <div
-                              key={issue.manifestPath}
-                              className={'tree-row sh-tree-row sh-tree-issue-row' + (!serverHubTab && !kbPanelOpen && document?.path === issue.manifestPath ? ' is-open is-selected' : '')}
-                              style={{ paddingLeft: 20 }}
-                            >
-                              <button
-                                type="button"
-                                className="tree-label"
-                                title={`清单格式异常：${issue.reason}（点击打开修复）`}
-                                onClick={() => open(issue.manifestPath)}
-                              >
-                                <AlertTriangle size={13} className="sh-tree-issue-icon" />
-                                <span className="sh-tree-name">{issue.fileName}</span>
-                                <span className="sh-tree-warn" title={issue.reason}>异常</span>
-                              </button>
-                            </div>
-                          ))}
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  <div className={`root-row sh-pw-root-row${serverHubTab === 'passwords' ? ' is-active-root' : ''}`}>
-                    <span className="root-caret-spacer" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className={'root-label' + (serverHubTab === 'passwords' ? ' current' : '')}
-                      title="打开独立本地密码簿（~/.zloft/password-book.local.json，与知识库无关）"
-                      onClick={() => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('passwords') }}
-                    >
-                      <KeyRound size={14} />
-                      <span>密码簿</span>
-                      {passwordBookCount > 0 && <span className="root-badge">{passwordBookCount}</span>}
-                    </button>
-                    <span className="root-local-tag" title="独立存储于 ~/.zloft/，与知识库解耦">独立</span>
-                  </div>
-                </div>
               </>}
             </div>
-          </>}
+          )}
           <div className="sidebar-footer">
             <button className="theme-trigger" type="button" title={`外观：${themes[theme]} · 季节：${seasons[season]}`} aria-haspopup="dialog" aria-label="外观主题"
               onClick={() => prompt({ type: 'theme' })}><Palette size={15} /> {themes[theme]}</button>
             <div className="sidebar-footer-right">
-              {root && <button className="icon-button" onClick={() => prompt({ type: 'quick', initialQuery: '>' })} aria-label="命令面板" title={shortcut('命令面板 ⌘⇧P')}><Terminal size={15} /></button>}
+              {(root || desktop) && <button className="icon-button" onClick={() => prompt({ type: 'quick', initialQuery: '>' })} aria-label="命令面板" title={shortcut('命令面板 ⌘⇧P')}><Terminal size={15} /></button>}
               <button className="icon-button" onClick={() => prompt({ type: 'shortcuts' })} aria-label="快捷键速查" title="快捷键速查"><Keyboard size={15} /></button>
               {root && <button className="icon-button" onClick={showTrash} aria-label="回收站" title="回收站"><Trash2 size={15} /></button>}
             </div>
@@ -2020,7 +2130,7 @@ export default function App() {
       <main className="main-pane">
         <header className="topbar" data-focus-toggle={openKind && openKind !== 'file' ? 'available' : undefined}>
           {!sideVisible && <button className="icon-button" title={shortcut('显示侧栏 ⌘⇧L')} aria-label="显示侧栏" onClick={() => setSideVisible(true)}><PanelLeft size={17} /></button>}
-          {root && (
+          {(root || navHistory.length > 0) && (
             <div className="nav-history" aria-label="浏览历史">
               <button className="icon-button" title={shortcut('后退 ⌘[')} aria-label="后退" disabled={navIndex <= 0 || busy} onClick={() => navigateHistory(-1)}><ArrowLeft size={15} /></button>
               <button className="icon-button" title={shortcut('前进 ⌘]')} aria-label="前进" disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || busy} onClick={() => navigateHistory(1)}><ArrowRight size={15} /></button>
@@ -2037,7 +2147,7 @@ export default function App() {
                   {isLast
                     ? <button className="breadcrumb-file" title="点击重命名当前文件" onClick={renameCurrent}>{displayName(part)}<Pencil size={12} /></button>
                     : isServerRoot
-                      ? <button className="breadcrumb-folder" title="打开服务器工作台" onClick={() => { setFocusMode(false); setKbPanelOpen(false); setServerHubTab('servers') }}>服务器</button>
+                      ? <button className="breadcrumb-folder" title="打开服务器工作台" onClick={() => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('servers') }}>服务器</button>
                       : <button className="breadcrumb-folder" title={`在侧栏定位 ${folderPath}`}
                           onClick={() => selectBreadcrumbFolder(folderPath)}
                           onContextMenu={event => openEntryContextMenu(event, { path: folderPath, name: part, kind: 'folder', children: [] })}>{part}</button>}
@@ -2059,7 +2169,7 @@ export default function App() {
                 <Columns2 size={16} />
               </button>
             )}
-            {document && (
+            {document && root && !document.path.startsWith('@servers/') && (
               <button
                 className={'icon-button star-btn' + (isCurrentPinned ? ' is-starred' : '')}
                 aria-label={isCurrentPinned ? '取消收藏' : '收藏当前文件'}
@@ -2078,7 +2188,7 @@ export default function App() {
           </div>
         </header>
 
-        {root && openTabs.length > 0 && (
+        {openTabs.length > 0 && (
           <div className="tab-strip" role="tablist" aria-label="已打开的文件标签页">
             {openTabs.map(tabPath => {
               const isActive = document?.path === tabPath
@@ -2114,16 +2224,18 @@ export default function App() {
                 </div>
               )
             })}
-            <button
-              type="button"
-              className="icon-button tab-add"
-              title={shortcut('一键新建未命名笔记 (.txt) ⌘⇧N')}
-              aria-label="新建未命名笔记"
-              disabled={busy}
-              onClick={() => create('note', undefined, 'txt')}
-            >
-              <Plus size={14} />
-            </button>
+            {root && (
+              <button
+                type="button"
+                className="icon-button tab-add"
+                title={shortcut('一键新建未命名笔记 (.txt) ⌘⇧N')}
+                aria-label="新建未命名笔记"
+                disabled={busy}
+                onClick={() => create('note', undefined, 'txt')}
+              >
+                <Plus size={14} />
+              </button>
+            )}
           </div>
         )}
 
@@ -2136,56 +2248,30 @@ export default function App() {
         {(error || status === 'error') && !modal && <div className="notice" role="alert">
           <span>{error || '未能保存，当前编辑仍在窗口中。'}</span>
           {status === 'error' && <>
-            <button disabled={busy} onClick={recoverDraft}>另存草稿</button>
+            {root && <button disabled={busy} onClick={recoverDraft}>另存草稿</button>}
             <button onClick={() => prompt({ type: 'reload' })}>重新打开</button>
           </>}
           {status !== 'error' && <button className="icon-button" onClick={() => setError('')} aria-label="关闭提示"><X size={15} /></button>}
         </div>}
 
-        {initializing ? <div className="center-state">正在打开笔记库…</div> : serverHubTab ? (
-          <ServerHubPanel
-            initialTab={serverHubTab}
-            initialAction={serverHubAction}
-            onActionHandled={() => setServerHubAction(null)}
-            onClose={() => { setServerHubTab(null); setServerHubAction(null) }}
-            onOpenManifest={manifestPath => open(manifestPath)}
-            onOpenAgentSetup={() => setAgentSetupOpen(true)}
-            onLibraryMutated={async () => {
-              await refresh()
-              await refreshServerSidebar()
-              const active = session.current
-              if (active && active.path.startsWith('@servers/') && !active.dirty) {
-                try {
-                  const { doc } = await readSession(active.path)
-                  showDocument(doc)
-                } catch {
-                  // Manifest may have been deleted or renamed; ignore reload error.
-                }
-              }
-            }}
-            onToast={showToast}
-          />
-        ) : !root ? (
+        {initializing ? <div className="center-state">正在加载工作区…</div> : !desktop && !root ? (
           <div className="center-state">
             <div className="empty-icon"><FolderOpen size={30} strokeWidth={1.7} /></div>
             <h1>欢迎使用 ZLoft</h1>
             <p>选择一个本地文件夹作为笔记库，或直接打开服务器工作台并一键接入 Codex / Antigravity / WorkBuddy 桌面端。</p>
-            <div className="welcome-actions">
-              <button className="primary" disabled={busy} onClick={() => void pickLibrary()}><FolderOpen size={16} /> 选择笔记库文件夹</button>
-              {desktop && (
-                <>
-                  <button className="secondary" onClick={() => setAgentSetupOpen(true)}><Bot size={16} /> 接入 AI 助手</button>
-                  <button className="secondary" onClick={() => setServerHubTab('servers')}><Server size={16} /> 服务器工作台</button>
-                </>
-              )}
-            </div>
-            {!desktop && <small>请在 ZLoft 桌面应用中打开本地笔记库或接入 AI 助手。</small>}
+            <small>请在 ZLoft 桌面应用中打开本地笔记库、服务器工作台或接入 AI 助手。</small>
           </div>
+        ) : serverHubTab ? (
+          renderServerHubPanel(serverHubTab)
         ) : kbPanelOpen ? (
           <KnowledgeBasePanel
             initialAction={kbPanelAction}
             onActionHandled={() => setKbPanelAction(null)}
-            onClose={() => { setKbPanelOpen(false); setKbPanelAction(null) }}
+            onClose={() => {
+              setKbPanelOpen(false)
+              setKbPanelAction(null)
+              if (!root && !document && desktop) selectServerHubTab(lastServerTabRef.current)
+            }}
             onChanged={async () => {
               setKbEntriesMap({})
               await refreshKnowledgeBases()
@@ -2196,107 +2282,7 @@ export default function App() {
             }}
             onToast={showToast}
           />
-        ) : !document ? (
-          <div className="home-launchpad motion-view-enter">
-            <SeasonAmbient season={resolvedSeason} variant="hero" />
-            <div className="home-inner">
-              <div className="home-hero">
-                <div className="home-hero-title">
-                  <div className="home-hero-badge"><BookOpen size={22} strokeWidth={2.1} /></div>
-                  <div>
-                    <h1>{nameOf(root) || 'ZLoft 工作台'}</h1>
-                    <p>共 {documents.length} 个文档 · 随时记录想法、整理表格与知识</p>
-                  </div>
-                </div>
-                <button className="secondary" onClick={() => prompt({ type: 'quick', initialQuery: '>' })}>
-                  <Terminal size={15} /> 命令面板
-                </button>
-              </div>
-
-              <div className="home-actions">
-                <button className="home-action-card is-primary" disabled={busy} onClick={() => create('note', undefined, 'txt')}>
-                  <span className="home-action-icon"><Sparkles size={17} /></span>
-                  <strong>一键写笔记</strong>
-                  <span>立即创建未命名文本 (.txt)</span>
-                </button>
-                <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'note' })}>
-                  <span className="home-action-icon"><FilePlus2 size={17} /></span>
-                  <strong>新建笔记…</strong>
-                  <span>默认 .txt，可选 MD / 代码</span>
-                </button>
-                <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'sheet' })}>
-                  <span className="home-action-icon"><FileSpreadsheet size={17} /></span>
-                  <strong>新建表格</strong>
-                  <span>创建 .xlsx / .csv 计算表</span>
-                </button>
-                <button className="home-action-card" onClick={() => prompt({ type: 'quick', initialQuery: '' })}>
-                  <span className="home-action-icon"><Search size={17} /></span>
-                  <strong>快速打开</strong>
-                  <span>按文件名或命令秒级跳转</span>
-                </button>
-                <button className="home-action-card" onClick={() => setServerHubTab('servers')}>
-                  <span className="home-action-icon"><Server size={17} /></span>
-                  <strong>服务器工作台</strong>
-                  <span>管理 SSH 连接、清单与密码簿</span>
-                </button>
-                {desktop && (
-                  <button className="home-action-card" onClick={() => setAgentSetupOpen(true)}>
-                    <span className="home-action-icon"><Bot size={17} /></span>
-                    <strong>接入 AI 助手</strong>
-                    <span>一键配置 Codex / Antigravity / WorkBuddy</span>
-                  </button>
-                )}
-              </div>
-
-              {validPinned.length > 0 && (
-                <section className="home-section">
-                  <div className="home-section-header">
-                    <span><Star size={13} style={{ color: 'var(--star)' }} fill="currentColor" /> 已收藏</span>
-                  </div>
-                  <div className="home-file-grid">
-                    {validPinned.slice(0, 6).map(path => (
-                      <button key={path} className="home-file-card" onClick={() => open(path)}>
-                        <KindIcon kind={documentKind(path)} size={16} />
-                        <span className="home-file-meta">
-                          <strong>{displayName(path)}</strong>
-                          <small>{parentOf(path) || '根目录'}</small>
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {validRecents.length > 0 && (
-                <section className="home-section">
-                  <div className="home-section-header">
-                    <span><Clock size={13} /> 最近打开</span>
-                  </div>
-                  <div className="home-file-grid">
-                    {validRecents.slice(0, 6).map(item => (
-                      <button key={item.path} className="home-file-card" onClick={() => open(item.path)}>
-                        <KindIcon kind={documentKind(item.path)} size={16} />
-                        <span className="home-file-meta">
-                          <strong>{displayName(item.path)}</strong>
-                          <small>{parentOf(item.path) || '根目录'}</small>
-                        </span>
-                        <span className="home-file-time">{formatRelativeTime(item.openedAt)}</span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              <div className="home-shortcuts">
-                <span><kbd>{shortcut('⌘⇧N')}</kbd> 一键新建</span>
-                <span><kbd>{shortcut('⌘P')}</kbd> 快速打开</span>
-                <span><kbd>{shortcut('⌘⇧P')}</kbd> 命令面板</span>
-                <span><kbd>{shortcut('⌘⇧F')}</kbd> 全文搜索</span>
-                <span><kbd>{shortcut('⌘⇧J')}</kbd> 专注模式</span>
-              </div>
-            </div>
-          </div>
-        ) : (
+        ) : document ? (
           <div
             className={splitDocument ? 'split-workspace is-split' : 'split-workspace'}
             data-resetting={splitResetting ? 'true' : undefined}
@@ -2375,6 +2361,108 @@ export default function App() {
               </section>
             </>}
           </div>
+        ) : root ? (
+          <div className="home-launchpad motion-view-enter">
+            <SeasonAmbient season={resolvedSeason} variant="hero" />
+            <div className="home-inner">
+              <div className="home-hero">
+                <div className="home-hero-title">
+                  <div className="home-hero-badge"><BookOpen size={22} strokeWidth={2.1} /></div>
+                  <div>
+                    <h1>{nameOf(root) || 'ZLoft 工作台'}</h1>
+                    <p>共 {documents.length} 个文档 · 随时记录想法、整理表格与知识</p>
+                  </div>
+                </div>
+                <button className="secondary" onClick={() => prompt({ type: 'quick', initialQuery: '>' })}>
+                  <Terminal size={15} /> 命令面板
+                </button>
+              </div>
+
+              <div className="home-actions">
+                <button className="home-action-card is-primary" disabled={busy} onClick={() => create('note', undefined, 'txt')}>
+                  <span className="home-action-icon"><Sparkles size={17} /></span>
+                  <strong>一键写笔记</strong>
+                  <span>立即创建未命名文本 (.txt)</span>
+                </button>
+                <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'note' })}>
+                  <span className="home-action-icon"><FilePlus2 size={17} /></span>
+                  <strong>新建笔记…</strong>
+                  <span>默认 .txt，可选 MD / 代码</span>
+                </button>
+                <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'sheet' })}>
+                  <span className="home-action-icon"><FileSpreadsheet size={17} /></span>
+                  <strong>新建表格</strong>
+                  <span>创建 .xlsx / .csv 计算表</span>
+                </button>
+                <button className="home-action-card" onClick={() => prompt({ type: 'quick', initialQuery: '' })}>
+                  <span className="home-action-icon"><Search size={17} /></span>
+                  <strong>快速打开</strong>
+                  <span>按文件名或命令秒级跳转</span>
+                </button>
+                <button className="home-action-card" onClick={() => selectServerHubTab('servers')}>
+                  <span className="home-action-icon"><Server size={17} /></span>
+                  <strong>服务器工作台</strong>
+                  <span>管理 SSH 连接、清单与密码簿</span>
+                </button>
+                {desktop && (
+                  <button className="home-action-card" onClick={() => setAgentSetupOpen(true)}>
+                    <span className="home-action-icon"><Bot size={17} /></span>
+                    <strong>接入 AI 助手</strong>
+                    <span>一键配置 Codex / Antigravity / WorkBuddy</span>
+                  </button>
+                )}
+              </div>
+
+              {validPinned.length > 0 && (
+                <section className="home-section">
+                  <div className="home-section-header">
+                    <span><Star size={13} style={{ color: 'var(--star)' }} fill="currentColor" /> 已收藏</span>
+                  </div>
+                  <div className="home-file-grid">
+                    {validPinned.slice(0, 6).map(path => (
+                      <button key={path} className="home-file-card" onClick={() => open(path)}>
+                        <KindIcon kind={documentKind(path)} size={16} />
+                        <span className="home-file-meta">
+                          <strong>{displayName(path)}</strong>
+                          <small>{parentOf(path) || '根目录'}</small>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {validRecents.length > 0 && (
+                <section className="home-section">
+                  <div className="home-section-header">
+                    <span><Clock size={13} /> 最近打开</span>
+                  </div>
+                  <div className="home-file-grid">
+                    {validRecents.slice(0, 6).map(item => (
+                      <button key={item.path} className="home-file-card" onClick={() => open(item.path)}>
+                        <KindIcon kind={documentKind(item.path)} size={16} />
+                        <span className="home-file-meta">
+                          <strong>{displayName(item.path)}</strong>
+                          <small>{parentOf(item.path) || '根目录'}</small>
+                        </span>
+                        <span className="home-file-time">{formatRelativeTime(item.openedAt)}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              <div className="home-shortcuts">
+                <span><kbd>{shortcut('⌘⇧N')}</kbd> 一键新建</span>
+                <span><kbd>{shortcut('⌘P')}</kbd> 快速打开</span>
+                <span><kbd>{shortcut('⌘⇧P')}</kbd> 命令面板</span>
+                <span><kbd>{shortcut('⌘⇧F')}</kbd> 全文搜索</span>
+                <span><kbd>{shortcut('⌘⇧J')}</kbd> 专注模式</span>
+              </div>
+            </div>
+          </div>
+        ) : (
+          renderServerHubPanel(lastServerTabRef.current)
         )}
       </main>
 

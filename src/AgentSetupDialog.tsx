@@ -12,6 +12,7 @@ import {
   PlugZap,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import { api, desktop, explain } from './api'
@@ -42,6 +43,8 @@ function stateBadge(state: string): { label: string; tone: 'ok' | 'info' | 'warn
       return { label: '待接入', tone: 'info' }
     case 'manual_import':
       return { label: '需在客户端导入', tone: 'info' }
+    case 'unsupported':
+      return { label: '客户端暂不支持', tone: 'info' }
     case 'configured_conflict':
       return { label: '已有冲突配置', tone: 'warn' }
     case 'conflict_custom':
@@ -73,6 +76,8 @@ export default function AgentSetupDialog({
 
   const [installMcp, setInstallMcp] = useState(true)
   const [installSkill, setInstallSkill] = useState(true)
+  const [installHook, setInstallHook] = useState(true)
+  const [showHookPreview, setShowHookPreview] = useState(false)
   const [applying, setApplying] = useState(false)
   const [applyResult, setApplyResult] = useState<ApplyAgentSetupResult | null>(null)
 
@@ -111,6 +116,8 @@ export default function AgentSetupDialog({
     if (!activeClient) return
     setInstallMcp(activeClient.canAutoWriteMcp)
     setInstallSkill(activeClient.canAutoWriteSkill && activeClient.skillState !== 'reused_shared')
+    setInstallHook(activeClient.canAutoWriteHook)
+    setShowHookPreview(activeClient.hookState === 'configured_conflict' || activeClient.hookState === 'invalid_file')
     setShowRawFields(activeClient.mcpState === 'configured_conflict' || activeClient.mcpState === 'invalid_file')
   }, [activeClient?.client, activeClient?.snapshotFingerprint])
 
@@ -167,6 +174,7 @@ export default function AgentSetupDialog({
         client: activeClient.client,
         installMcp,
         installSkill,
+        installHook,
         workbuddyTarget: activeClient.client === 'workbuddy' ? workbuddyTarget : null,
         expectedFingerprint: activeClient.snapshotFingerprint,
       })
@@ -214,7 +222,9 @@ export default function AgentSetupDialog({
   const canSubmitApply = Boolean(
     activeClient &&
       !applying &&
-      ((installMcp && activeClient.canAutoWriteMcp) || (installSkill && activeClient.canAutoWriteSkill)),
+      ((installMcp && activeClient.canAutoWriteMcp) ||
+        (installSkill && activeClient.canAutoWriteSkill) ||
+        (installHook && activeClient.canAutoWriteHook)),
   )
 
   return (
@@ -337,8 +347,8 @@ export default function AgentSetupDialog({
             <div className="agent-security-notice">
               <ShieldAlert size={15} />
               <span>
-                <strong>启用前提示：</strong>
-                接入的是用户级全局配置，仅影响本机同账户原生客户端（不含 WSL/远端）。SSH MCP 含命令执行与文件传输能力，通用技能无法替代强制权限隔离——请保留客户端审批确认并优先使用最小权限账号。本工具不会修改 <code>hooks.json</code>，改动任何已有配置前都会先生成唯一 <code>.bak</code> 备份。
+                <strong>安全提示（强烈建议启用强安检 Hook）：</strong>
+                SSH MCP 含命令执行与文件传输能力，仅靠技能提示词（<code>SKILL.md</code>）属于软约束，不能替代机械拦截。建议同时勾选下方 <strong>强安检 Hook（<code>zloft-ssh-guard</code>）</strong>，实现只读排查自动放行、写/删/上传/重启强制本机人工确认并保护密码簿与安全配置。改动任何已有配置前都会先生成唯一 <code>.bak</code> 备份。
               </span>
             </div>
 
@@ -455,7 +465,63 @@ export default function AgentSetupDialog({
                       )}
                     </div>
                   </div>
+
+                  {/* Item 3: PreToolUse Security Hook */}
+                  <div className={`agent-item-card${activeClient.canAutoWriteHook ? '' : ' is-readonly'}`}>
+                    {activeClient.hookSupported ? (
+                      <input
+                        id="agent-install-hook"
+                        type="checkbox"
+                        checked={installHook}
+                        disabled={!activeClient.canAutoWriteHook}
+                        onChange={e => setInstallHook(e.target.checked)}
+                      />
+                    ) : (
+                      <ShieldCheck size={15} className="agent-item-icon" />
+                    )}
+                    <div className="agent-item-content">
+                      <div className="agent-item-top">
+                        <label htmlFor="agent-install-hook">
+                          <strong>安装强安检 Hook（zloft-ssh-guard，推荐）</strong>
+                        </label>
+                        <span className={`agent-badge is-${stateBadge(activeClient.hookState).tone}`}>
+                          {activeClient.hookState === 'missing' ? '待安装（推荐）' : stateBadge(activeClient.hookState).label}
+                        </span>
+                      </div>
+                      {activeClient.hookTargetPath && (
+                        <code className="agent-path-line">{activeClient.hookTargetPath}</code>
+                      )}
+                      <p>{activeClient.hookStateDetail}</p>
+                      {activeClient.hookPreview && (
+                        <div className="agent-inline-ops">
+                          <button
+                            type="button"
+                            className="secondary sh-btn-sm"
+                            onClick={() => setShowHookPreview(v => !v)}
+                          >
+                            {showHookPreview ? '收起 Hook 预览' : '查看 Hook 配置预览'}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary sh-btn-sm"
+                            onClick={() => void copyText('hook-preview', activeClient.hookPreview, 'Hook 配置 JSON')}
+                          >
+                            {copiedKey === 'hook-preview' ? <Check size={12} /> : <Copy size={12} />} 复制 Hook JSON
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
+
+                {showHookPreview && activeClient.hookPreview && (
+                  <div className="agent-preview-box">
+                    <div className="agent-preview-head">
+                      <strong>将写入的强安检 Hook 配置预览（保留原 hooks.json 其他项）</strong>
+                    </div>
+                    <pre className="agent-code-block"><code>{activeClient.hookPreview}</code></pre>
+                  </div>
+                )}
 
                 {/* Config Preview & Copy Fallbacks */}
                 {activeClient.configPreview && (
@@ -531,6 +597,10 @@ export default function AgentSetupDialog({
                       <li>
                         MCP：{applyResult.mcp.message}
                         {applyResult.mcp.backupPath && <>（原备份：<code>{applyResult.mcp.backupPath}</code>）</>}
+                      </li>
+                      <li>
+                        强安检 Hook：{applyResult.hook.message}
+                        {applyResult.hook.backupPath && <>（原备份：<code>{applyResult.hook.backupPath}</code>）</>}
                       </li>
                     </ul>
                     <ol className="agent-next-steps">

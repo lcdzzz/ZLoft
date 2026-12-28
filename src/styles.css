@@ -478,6 +478,14 @@ body.is-resizing-col * {
   min-height: 0;
   padding: 0 10px 16px;
 }
+.sidebar-scroll.is-standalone {
+  padding-top: 6px;
+}
+.workspace-sibling-group.is-first {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
 
 .pinned-section {
   margin-bottom: 12px;
@@ -4084,6 +4092,24 @@ body.is-resizing-col * {
   background: var(--accent-soft);
   color: var(--accent-dark);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sh-svc-toggle {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.sh-svc-toggle:hover {
+  border-color: var(--edge);
+  color: var(--ink);
+  background: var(--interactive);
 }
 .sh-tag {
   font-size: 11px;

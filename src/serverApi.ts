@@ -241,6 +241,13 @@ export interface ClientSetupStatus {
   skillStateDetail: string
   canAutoWriteSkill: boolean
   skillManualZip: boolean
+  hookSupported: boolean
+  hookTargetPath: string
+  hookScriptPath?: string | null
+  hookState: string
+  hookStateDetail: string
+  canAutoWriteHook: boolean
+  hookPreview: string
   configPreview: string
   fullNewFilePreview: string
   rawFields?: RawMcpFields | null
@@ -270,6 +277,7 @@ export interface ApplyAgentSetupInput {
   client: AgentClient
   installMcp: boolean
   installSkill: boolean
+  installHook: boolean
   workbuddyTarget?: WorkbuddyTarget | null
   expectedFingerprint: string
 }
@@ -285,6 +293,7 @@ export interface ApplyAgentSetupResult {
   ok: boolean
   skill: ApplyItemResult
   mcp: ApplyItemResult
+  hook: ApplyItemResult
   nextSteps: string[]
 }
 

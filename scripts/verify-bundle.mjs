@@ -15,6 +15,12 @@ const expectedVersion = rootPkg.version
 const sourceSkill = fs
   .readFileSync(path.resolve('agent-assets/skills/zloft-ssh/SKILL.md'), 'utf8')
   .replace(/\r\n/g, '\n')
+const sourceCodexGuard = fs
+  .readFileSync(path.resolve('mcp/zloft-ssh-guard/guard.mjs'), 'utf8')
+  .replace(/\r\n/g, '\n')
+const sourceAgyGuard = fs
+  .readFileSync(path.resolve('mcp/zloft-ssh-guard/antigravity/zloft_ssh_guard.py'), 'utf8')
+  .replace(/\r\n/g, '\n')
 
 const tmp = path.resolve('.tooling/tmp')
 fs.mkdirSync(tmp, { recursive: true })
@@ -87,7 +93,17 @@ try {
   assert.deepEqual(zipEntries, ['zloft-ssh/SKILL.md'])
   assert.equal((await zip.file('zloft-ssh/SKILL.md').async('string')).replace(/\r\n/g, '\n'), sourceSkill)
 
-  console.log(binary, entry, 'skill+zip verified')
+  // Verify bundled PreToolUse security hooks (Codex + Antigravity)
+  const bundledCodexGuard = path.join(pkg, 'hooks/zloft-ssh-guard/guard.mjs')
+  const bundledAgyGuard = path.join(pkg, 'hooks/antigravity/zloft_ssh_guard.py')
+  for (const rel of ['guard.mjs', 'confirm.mjs', 'details.mjs', 'local.mjs', 'readonly.mjs', 'trust.mjs']) {
+    assert(fs.existsSync(path.join(pkg, 'hooks/zloft-ssh-guard', rel)), `Missing bundled Codex hook file: ${rel}`)
+  }
+  assert(fs.existsSync(bundledAgyGuard), 'Missing bundled Antigravity hook script')
+  assert.equal(fs.readFileSync(bundledCodexGuard, 'utf8').replace(/\r\n/g, '\n'), sourceCodexGuard)
+  assert.equal(fs.readFileSync(bundledAgyGuard, 'utf8').replace(/\r\n/g, '\n'), sourceAgyGuard)
+
+  console.log(binary, entry, 'skill+zip+hooks verified')
   // Reject accidental imports from the checkout even though the sandbox lives below it.
   const guard = path.join(box, 'imports.mjs')
   fs.writeFileSync(

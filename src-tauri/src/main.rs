@@ -577,9 +577,9 @@ async fn test_server_connection(app: tauri::AppHandle, id: String) -> Result<Con
 
 #[tauri::command]
 fn open_ssh_terminal(id: String) -> Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return server_hub::open_terminal(&hub::global()?, &id);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     Err(format!("当前平台不支持此终端入口：{id}"))
 }
 

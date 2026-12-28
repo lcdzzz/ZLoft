@@ -199,7 +199,7 @@ export default function KnowledgeBasePanel({
           <button type="button" className="icon-button" title="刷新" onClick={() => { triggerRefreshSpin(); void load() }}>
             <RefreshCw size={15} className={refreshSpin ? 'motion-spin-once' : undefined} />
           </button>
-          <button type="button" className="icon-button" title="返回笔记" onClick={onClose}>
+          <button type="button" className="icon-button" title="关闭" aria-label="关闭知识库配置" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
