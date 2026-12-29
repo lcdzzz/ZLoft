@@ -16,18 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - targets: aarch64-apple-darwin, x86_64-apple-darwin
             os: macos-latest
-            arch: macos-arm64
-            run_rust_tests: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            arch: macos-x64
-            run_rust_tests: false
-          - target: x86_64-pc-windows-msvc
+            arch: macos
+          - targets: x86_64-pc-windows-msvc
             os: windows-latest
             arch: windows-x64
-            run_rust_tests: true
 
     steps:
       - name: Checkout repository
@@ -77,7 +71,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -97,7 +91,6 @@ jobs:
         run: npm run build
 
       - name: Run Rust tests
-        if: matrix.run_rust_tests
         run: npm run desktop:test
 
       - name: Verify AI assistant guide Windows PowerShell download snippet syntax
@@ -124,7 +117,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $release = "src-tauri/target/${{ matrix.target }}/release"
+          $release = "src-tauri/target/x86_64-pc-windows-msvc/release"
           $installers = @(Get-ChildItem "$release/bundle/nsis" -Filter '*.exe')
           if ($installers.Count -ne 1) { throw "Expected one NSIS installer" }
           $dest = Join-Path $env:GITHUB_WORKSPACE '.tooling\windows-install'
@@ -179,20 +172,24 @@ jobs:
           New-Item -ItemType Directory -Force release-artifacts | Out-Null
           Copy-Item -LiteralPath $installers[0].FullName -Destination "release-artifacts/ZLoft-$env:GITHUB_REF_NAME-${{ matrix.arch }}-setup.exe"
 
-      - name: Build macOS application bundle
+      - name: Build macOS arm64 application bundle
         if: runner.os == 'macOS'
-        run: npm run desktop:build -- --target ${{ matrix.target }}
+        run: npm run desktop:build -- --target aarch64-apple-darwin
 
       - name: Verify bundled MCP (arm64 runtime)
-        run: node scripts/verify-bundle.mjs "src-tauri/target/${{ matrix.target }}/release/bundle/macos/ZLoft.app"
-        if: runner.os == 'macOS' && matrix.run_rust_tests
+        if: runner.os == 'macOS'
+        run: node scripts/verify-bundle.mjs "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/ZLoft.app"
+
+      - name: Build macOS x64 application bundle
+        if: runner.os == 'macOS'
+        run: npm run desktop:build -- --target x86_64-apple-darwin
 
       - name: Verify bundled macOS x64 structure (static)
-        if: runner.os == 'macOS' && !matrix.run_rust_tests
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/ZLoft.app"
+          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/ZLoft.app"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${APP}/Contents/Info.plist")"
           PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
@@ -208,42 +205,46 @@ jobs:
           test -f "${RES}/hooks/antigravity/zloft_ssh_guard.py"
           node -e "const p=require('./'+process.argv[1]); if (p.version !== process.argv[2]) process.exit(1)" "${RES}/package.json" "${TAG_VERSION}"
 
-      - name: Package release archives
+      - name: Package macOS release archives (arm64 & x64)
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
-          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ZLoft.app"
           OUT_DIR="release-artifacts"
-          ZIP_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.zip"
-          DMG_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.dmg"
-          DMG_STAGE="$(mktemp -d)"
-
-          if [[ ! -d "${APP_PATH}" ]]; then
-            echo "::error::Expected app bundle not found at ${APP_PATH}"
-            exit 1
-          fi
-
           mkdir -p "${OUT_DIR}"
 
-          # Package .app into a macOS-safe zip preserving bundle metadata and symlinks
-          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
+          package_arch() {
+            local TARGET="$1"
+            local ARCH="$2"
+            local APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ZLoft.app"
+            local ZIP_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.zip"
+            local DMG_PATH="${OUT_DIR}/ZLoft-${VERSION}-${ARCH}.dmg"
+            local DMG_STAGE
+            DMG_STAGE="$(mktemp -d)"
 
-          # Build a clean compressed .dmg with Applications symlink (no Finder AppleScript dependency)
-          cp -R "${APP_PATH}" "${DMG_STAGE}/ZLoft.app"
-          ln -s /Applications "${DMG_STAGE}/Applications"
-          hdiutil create \
-            -volname "ZLoft ${VERSION}" \
-            -srcfolder "${DMG_STAGE}" \
-            -ov \
-            -format UDZO \
-            "${DMG_PATH}"
-          rm -rf "${DMG_STAGE}"
+            if [[ ! -d "${APP_PATH}" ]]; then
+              echo "::error::Expected app bundle not found at ${APP_PATH}"
+              exit 1
+            fi
 
+            # Package .app into a macOS-safe zip preserving bundle metadata and symlinks
+            ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
+
+            # Build a clean compressed .dmg with Applications symlink (no Finder AppleScript dependency)
+            cp -R "${APP_PATH}" "${DMG_STAGE}/ZLoft.app"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            hdiutil create \
+              -volname "ZLoft ${VERSION}" \
+              -srcfolder "${DMG_STAGE}" \
+              -ov \
+              -format UDZO \
+              "${DMG_PATH}"
+            rm -rf "${DMG_STAGE}"
+          }
+
+          package_arch "aarch64-apple-darwin" "macos-arm64"
+          package_arch "x86_64-apple-darwin" "macos-x64"
           ls -lh "${OUT_DIR}"
 
       - name: Upload build artifacts
