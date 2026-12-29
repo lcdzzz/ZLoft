@@ -334,7 +334,11 @@ test('exec review includes target, translation, bounded preview, complete privat
 test('installer CLI: dry-run, existing unrelated hooks, CRLF, idempotency, invocation from a different cwd', t => {
   const { root, box, opts, pre } = fixture(t)
   const copy = path.join(box, 'Repo Folder', 'zloft-ssh-guard')
-  fs.cpSync(source, copy, { recursive: true })
+  fs.mkdirSync(copy, { recursive: true })
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    if (entry.isFile()) fs.copyFileSync(path.join(source, entry.name), path.join(copy, entry.name))
+  }
+  assert.equal(fs.existsSync(path.join(copy, 'install.mjs')), true)
   const install = (...args) => spawnSync(process.execPath, [path.join(copy, 'install.mjs'), ...args], opts)
   const run = (...args) => {
     const res = install(...args)
