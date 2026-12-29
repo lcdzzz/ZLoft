@@ -3,7 +3,7 @@ import { preference } from './preferences'
 import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Bot, ChevronDown, ChevronRight, CircleCheck, Clock, Columns2, Copy, Crosshair, Database,
+  AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Bot, ChevronDown, ChevronRight, CircleCheck, CircleHelp, Clock, Columns2, Copy, Crosshair, Database,
   FileCode2, FilePlus2, FileSpreadsheet, FileText, FolderMinus, FolderOpen, FolderPlus, Folders,
   History, KeyRound, Keyboard, ListTree, Maximize2, Minimize2, Moon, MoreHorizontal, Palette, PanelLeft, Pencil, Plus,
   RefreshCw, Search, Server, Settings2, Sparkles, Star, Sun, Terminal, Trash2, WrapText, X,
@@ -60,6 +60,7 @@ type Modal =
   | { type: 'delete-trash'; item: TrashItem | null }
 
 const emptyHits: SearchHit[] = []
+const ZLOFT_GITHUB_URL = 'https://github.com/lcdzzz/ZLoft'
 const names: Record<NewEntryKind, string> = { note: '笔记', sheet: '表格', folder: '文件夹' }
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 const sidebarWidthKey = 'zloft.sidebarWidth'
@@ -1556,6 +1557,13 @@ export default function App() {
     setModal(null)
     if (status !== 'error') setError('')
   }
+  const openGitHubRepo = () => {
+    if (desktop) {
+      void api.openExternal(ZLOFT_GITHUB_URL).catch(err => setError(explain(err)))
+    } else {
+      window.open(ZLOFT_GITHUB_URL, '_blank', 'noopener,noreferrer')
+    }
+  }
   const statusText = { saved: '已保存', waiting: '待保存', saving: '保存中…', error: '保存失败' }[status]
   const isCurrentPinned = !!document && pinned.includes(document.path)
   const validPinned = pinned.filter(path => documentSet.has(path))
@@ -1583,6 +1591,7 @@ export default function App() {
     { id: 'agent-setup', label: '接入 AI 助手（Codex / Antigravity / WorkBuddy）', detail: '自检 Node.js 与内置 SSH MCP，一键安全写入桌面端配置与通用技能', icon: <Bot size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setAgentSetupOpen(true) } },
     { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, disabled: !root, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
+    { id: 'github', label: '打开 ZLoft GitHub 仓库', detail: ZLOFT_GITHUB_URL, icon: <CircleHelp size={15} />, run: openGitHubRepo },
   ], [focusMode, document, openKind, sideVisible, isCurrentPinned, wrap, theme, season, editableOpen, root])
 
   const visibleKnowledgeBases = useMemo(() => knowledgeBases.filter(kb => !kb.hidden), [knowledgeBases])
@@ -2185,6 +2194,15 @@ export default function App() {
               <span className={`save-status ${status}`}>{status === 'saved' && <CircleCheck size={13} />}{statusText}</span>
               <button className="icon-button" aria-label="历史版本" title="历史版本" onClick={showHistory}><History size={16} /></button>
             </div>}
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="打开 ZLoft GitHub 仓库"
+              title="打开 ZLoft GitHub 仓库 (github.com/lcdzzz/ZLoft)"
+              onClick={openGitHubRepo}
+            >
+              <CircleHelp size={16} />
+            </button>
           </div>
         </header>
 
