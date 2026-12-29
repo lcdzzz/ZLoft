@@ -622,7 +622,11 @@ export default function ServerHubPanel({
                           <button
                             type="button"
                             className="secondary sh-btn-sm"
-                            title="使用系统 OpenSSH 打开终端连接（使用系统 known_hosts，密码需在终端输入）"
+                            title={
+                              isMac
+                                ? '使用系统 OpenSSH 打开终端（优先 iTerm2，未安装时回退 Terminal.app；通过一次性内存通道自动填充密码簿凭据）'
+                                : '使用系统 OpenSSH 打开终端（OpenSSH 8.4+ 自动通过一次性内存通道填充密码簿凭据）'
+                            }
                             onClick={() => void serverApi.openTerminal(server.id).catch(err => setError(explain(err)))}
                           >
                             <Terminal size={13} /> 终端

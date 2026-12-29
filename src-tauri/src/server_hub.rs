@@ -2067,7 +2067,43 @@ mod tests {
     }
 }
 
-fn build_ssh_terminal_args(root: &Path, id: &str) -> Result<Vec<String>> {
+struct SshTerminalPlan {
+    args: Vec<String>,
+    secret_slots: Vec<crate::ssh_askpass::SecretSlot>,
+}
+
+fn push_server_secret_slot(
+    slots: &mut Vec<crate::ssh_askpass::SecretSlot>,
+    server: &ServerSummary,
+    key_path: Option<&str>,
+    passwords: &[PasswordEntry],
+) {
+    let Some(cred_id) = server.credential_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(entry) = passwords.iter().find(|e| e.id == cred_id) else {
+        return;
+    };
+    if entry.password.is_empty() {
+        return;
+    }
+    if server.auth_type == "password" {
+        slots.push(crate::ssh_askpass::SecretSlot::password(
+            server.username.clone(),
+            server.host.clone(),
+            entry.password.clone(),
+        ));
+    } else if server.auth_type == "key" {
+        if let Some(kp) = key_path {
+            slots.push(crate::ssh_askpass::SecretSlot::passphrase(
+                kp.to_owned(),
+                entry.password.clone(),
+            ));
+        }
+    }
+}
+
+fn build_ssh_terminal_plan(root: &Path, id: &str) -> Result<SshTerminalPlan> {
     let servers = list_servers(root)?;
     let lookup = |name: &str| {
         let s = servers
@@ -2088,6 +2124,9 @@ fn build_ssh_terminal_args(root: &Path, id: &str) -> Result<Vec<String>> {
     };
     let server = lookup(id)?;
     let mut args = Vec::new();
+    let mut secret_slots = Vec::new();
+    let passwords = list_password_book(root).unwrap_or_default();
+
     if let Some(jump_id) = &server.jump_host {
         let jump = lookup(jump_id)?;
         if jump.jump_host.is_some() {
@@ -2100,7 +2139,18 @@ fn build_ssh_terminal_args(root: &Path, id: &str) -> Result<Vec<String>> {
         };
         args.push("-J".into());
         args.push(format!("{}@{}:{}", jump.username, host, jump.port));
+        let jump_key_path = if jump.auth_type == "key" {
+            jump.private_key_path
+                .as_deref()
+                .map(expand_home_path)
+                .and_then(|p| p.to_str().map(str::to_owned))
+        } else {
+            None
+        };
+        push_server_secret_slot(&mut secret_slots, jump, jump_key_path.as_deref(), &passwords);
     }
+
+    let mut target_key_str = None;
     if server.auth_type == "key" {
         let key = expand_home_path(server.private_key_path.as_deref().ok_or("缺少私钥路径")?);
         if !key.is_absolute() || !key.is_file() {
@@ -2108,17 +2158,45 @@ fn build_ssh_terminal_args(root: &Path, id: &str) -> Result<Vec<String>> {
         }
         let key_str = key
             .to_str()
-            .ok_or_else(|| "私钥路径包含无法解析的字符".to_owned())?;
+            .ok_or_else(|| "私钥路径包含无法解析的字符".to_owned())?
+            .to_owned();
         args.push("-i".into());
-        args.push(key_str.to_owned());
+        args.push(key_str.clone());
+        target_key_str = Some(key_str);
     }
+    push_server_secret_slot(
+        &mut secret_slots,
+        server,
+        target_key_str.as_deref(),
+        &passwords,
+    );
+
+    // Also consult ZLoft's verified known_hosts when path is whitespace-safe so already-verified hosts don't re-prompt.
+    if server.host_key_policy != "off" {
+        let kh = root.join(KNOWN_HOSTS_FILE);
+        if kh.is_file() {
+            let resolved = crate::platform::canonicalize(&kh).unwrap_or(kh);
+            if let Some(raw) = resolved.to_str() {
+                let portable = if cfg!(windows) {
+                    raw.replace('\\', "/")
+                } else {
+                    raw.to_owned()
+                };
+                if !portable.chars().any(|c| c.is_whitespace() || c == '"') {
+                    args.push("-o".into());
+                    args.push(format!("UserKnownHostsFile=~/.ssh/known_hosts {portable}"));
+                }
+            }
+        }
+    }
+
     // Never put passwords on the command line.
     args.push("-p".into());
     args.push(server.port.to_string());
     args.push("-l".into());
     args.push(server.username.clone());
     args.push(server.host.clone());
-    Ok(args)
+    Ok(SshTerminalPlan { args, secret_slots })
 }
 
 #[cfg(target_os = "macos")]
@@ -2127,7 +2205,11 @@ fn posix_single_quote(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn format_macos_terminal_script(script_path: &Path, ssh_args: &[String]) -> Result<String> {
+fn format_macos_terminal_script(
+    script_path: &Path,
+    ssh_args: &[String],
+    askpass: Option<&crate::ssh_askpass::AskpassEnv>,
+) -> Result<String> {
     let self_path = script_path
         .to_str()
         .ok_or_else(|| "临时脚本路径包含非法字符".to_owned())?;
@@ -2138,21 +2220,50 @@ fn format_macos_terminal_script(script_path: &Path, ssh_args: &[String]) -> Resu
         }
         cmd_parts.push(posix_single_quote(arg));
     }
-    Ok(format!(
-        "#!/bin/sh\nrm -f -- {}\nexec {}\n",
-        posix_single_quote(self_path),
-        cmd_parts.join(" ")
-    ))
+    let mut lines = vec![
+        "#!/bin/sh".to_owned(),
+        format!("rm -f -- {}", posix_single_quote(self_path)),
+    ];
+    if let Some(ap) = askpass {
+        let exe = ap
+            .executable
+            .to_str()
+            .ok_or_else(|| "ZLoft 可执行文件路径包含非法字符".to_owned())?;
+        lines.push(format!("export SSH_ASKPASS={}", posix_single_quote(exe)));
+        lines.push("export SSH_ASKPASS_REQUIRE=force".to_owned());
+        lines.push("export DISPLAY=:0".to_owned());
+        lines.push(format!(
+            "export {}={}",
+            crate::ssh_askpass::ENV_ENDPOINT,
+            posix_single_quote(&ap.endpoint)
+        ));
+        lines.push(format!(
+            "export {}={}",
+            crate::ssh_askpass::ENV_TOKEN,
+            posix_single_quote(&ap.token)
+        ));
+    }
+    lines.push("clear 2>/dev/null || true".to_owned());
+    lines.push(format!("exec {}", cmd_parts.join(" ")));
+    Ok(lines.join("\n") + "\n")
 }
 
 #[cfg(windows)]
 pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
-    let args = build_ssh_terminal_args(root, id)?;
-    // CREATE_NEW_CONSOLE. Never put passwords on the command line.
-    let mut child = Command::new(crate::platform::system_tool("OpenSSH/ssh.exe")?)
-        .args(&args)
-        .creation_flags(0x10)
+    let plan = build_ssh_terminal_plan(root, id)?;
+    let askpass = crate::ssh_askpass::start_session(plan.secret_slots)?;
+    // CREATE_NEW_CONSOLE. Never put passwords on the command line or on disk.
+    let mut cmd = Command::new(crate::platform::system_tool("OpenSSH/ssh.exe")?);
+    cmd.args(&plan.args).creation_flags(0x10);
+    if let Some(ap) = &askpass {
+        cmd.env("SSH_ASKPASS", &ap.executable)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", ":0")
+            .env(crate::ssh_askpass::ENV_ENDPOINT, &ap.endpoint)
+            .env(crate::ssh_askpass::ENV_TOKEN, &ap.token);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法启动 Windows OpenSSH 客户端，请检查安装。{e}"))?;
     std::thread::spawn(move || {
@@ -2162,16 +2273,43 @@ pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum MacosTerminalLauncher {
+    BundleId(&'static str),
+    AppName(String),
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_terminal_launcher(
+    env_override: Option<&str>,
+    home: Option<&Path>,
+    system_iterm_exists: bool,
+) -> MacosTerminalLauncher {
+    if let Some(custom) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return MacosTerminalLauncher::AppName(custom.to_owned());
+    }
+    let user_iterm_exists = home
+        .map(|h| h.join("Applications").join("iTerm.app").is_dir())
+        .unwrap_or(false);
+    if system_iterm_exists || user_iterm_exists {
+        MacosTerminalLauncher::BundleId("com.googlecode.iterm2")
+    } else {
+        MacosTerminalLauncher::AppName("Terminal".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let args = build_ssh_terminal_args(root, id)?;
+    let plan = build_ssh_terminal_plan(root, id)?;
+    let askpass = crate::ssh_askpass::start_session(plan.secret_slots)?;
     let script_path = std::env::temp_dir().join(format!(
         "zloft-ssh-{}.command",
         uuid::Uuid::new_v4().simple()
     ));
-    let content = format_macos_terminal_script(&script_path, &args)?;
+    let content = format_macos_terminal_script(&script_path, &plan.args, askpass.as_ref())?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2184,18 +2322,35 @@ pub fn open_terminal(root: &Path, id: &str) -> Result<()> {
     }
     drop(file);
 
-    let status = Command::new("/usr/bin/open")
-        .arg("-a")
-        .arg("Terminal")
+    let env_override = hub::setting("TERMINAL_APP");
+    let home = hub::home().ok();
+    let launcher = resolve_macos_terminal_launcher(
+        env_override.as_deref(),
+        home.as_deref(),
+        Path::new("/Applications/iTerm.app").is_dir(),
+    );
+
+    let mut open_cmd = Command::new("/usr/bin/open");
+    let label = match &launcher {
+        MacosTerminalLauncher::BundleId(bid) => {
+            open_cmd.arg("-b").arg(bid);
+            "iTerm2"
+        }
+        MacosTerminalLauncher::AppName(name) => {
+            open_cmd.arg("-a").arg(name);
+            name.as_str()
+        }
+    };
+    let status = open_cmd
         .arg(&script_path)
         .status()
         .map_err(|e| {
             let _ = fs::remove_file(&script_path);
-            format!("无法启动 macOS 终端：{e}")
+            format!("无法启动 macOS 终端（{label}）：{e}")
         })?;
     if !status.success() {
         let _ = fs::remove_file(&script_path);
-        return Err("macOS 终端启动失败，请确认 Terminal.app 可正常打开。".into());
+        return Err(format!("macOS 终端（{label}）启动失败，请确认应用可正常打开。"));
     }
     Ok(())
 }
@@ -2234,6 +2389,11 @@ fn extract_services_summary_strips_markdown_dedupes_and_skips_urls() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_terminal_script_quotes_safely_and_cleans_up() {
+    let ap = crate::ssh_askpass::AskpassEnv {
+        executable: PathBuf::from("/Applications/ZLoft.app/Contents/MacOS/zloft"),
+        endpoint: "/tmp/zloft-ap-1/askpass.sock".into(),
+        token: "deadbeef".into(),
+    };
     let script = format_macos_terminal_script(
         Path::new("/tmp/zloft-ssh-demo.command"),
         &[
@@ -2245,9 +2405,32 @@ fn macos_terminal_script_quotes_safely_and_cleans_up() {
             "ubuntu".into(),
             "10.0.0.1".into(),
         ],
+        Some(&ap),
     )
     .unwrap();
-    assert!(script.starts_with("#!/bin/sh\nrm -f -- '/tmp/zloft-ssh-demo.command'\nexec /usr/bin/ssh "));
+    assert!(script.starts_with("#!/bin/sh\nrm -f -- '/tmp/zloft-ssh-demo.command'\n"));
+    assert!(script.contains("export SSH_ASKPASS='/Applications/ZLoft.app/Contents/MacOS/zloft'\n"));
+    assert!(script.contains("export SSH_ASKPASS_REQUIRE=force\n"));
+    assert!(script.contains("export ZLOFT_ASKPASS_ENDPOINT='/tmp/zloft-ap-1/askpass.sock'\n"));
+    assert!(script.contains("export ZLOFT_ASKPASS_TOKEN='deadbeef'\n"));
+    assert!(script.contains("clear 2>/dev/null || true\nexec /usr/bin/ssh "));
     assert!(script.contains(r"'/Users/o'\''neil/my keys/id_ed25519'"));
     assert!(script.contains("'-p' '2222' '-l' 'ubuntu' '10.0.0.1'"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_terminal_launcher_prefers_iterm_with_env_override_and_terminal_fallback() {
+    assert_eq!(
+        resolve_macos_terminal_launcher(Some("Warp"), None, true),
+        MacosTerminalLauncher::AppName("Warp".into())
+    );
+    assert_eq!(
+        resolve_macos_terminal_launcher(None, None, true),
+        MacosTerminalLauncher::BundleId("com.googlecode.iterm2")
+    );
+    assert_eq!(
+        resolve_macos_terminal_launcher(None, None, false),
+        MacosTerminalLauncher::AppName("Terminal".into())
+    );
 }

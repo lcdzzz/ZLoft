@@ -6,6 +6,7 @@ mod knowledge_bases;
 mod library;
 mod platform;
 mod server_hub;
+mod ssh_askpass;
 mod text_file;
 mod vault;
 
@@ -757,6 +758,9 @@ fn confirm_legacy_settings(state: State<LibraryState>) -> Result<()> {
     fs::rename(&path, imported).map_err(|e| e.to_string())
 }
 fn main() {
+    if ssh_askpass::maybe_run_from_env() {
+        return;
+    }
     let first_arg = std::env::args_os().nth(1);
     if first_arg.as_deref() == Some(std::ffi::OsStr::new("--migration-session")) {
         if let Err(e) = server_hub::migration_session() {
