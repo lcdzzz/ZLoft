@@ -1,4 +1,4 @@
-# zloft-ssh 0.3.4
+# zloft-ssh 0.3.5
 
 本地 stdio SSH/SFTP MCP Server。普通用户无需克隆仓库或手动编译——直接下载安装 [ZLoft 正式版](https://github.com/lcdzzz/ZLoft/releases/latest) 后，在应用内打开 **「接入 AI 助手」** 即可自动探测本机 Node.js（需要 22.15+）、执行真实 MCP 握手自检，并安全写入 **Codex 桌面端**、**Antigravity 桌面端** 或 **WorkBuddy 桌面端** 配置与通用技能。
 
@@ -8,7 +8,7 @@
 2. 在欢迎页或「服务器工作台」点击 **「接入 AI 助手」**。
 3. 点击 **「测试 MCP 握手」** 确认 `zloft-ssh` 6 个工具就绪，再按对应桌面客户端一键写入或复制配置（同时支持勾选安装 **强安检 Hook `zloft-ssh-guard`**）：
    - **Codex 桌面端**：写入用户级 `config.toml`（Windows 默认 `%USERPROFILE%\.codex\config.toml`）、`~/.agents/skills/zloft-ssh/SKILL.md`，以及可选的 `~/.codex/hooks.json` 强安检 Hook（写入后彻底退出含后台进程重开，并在 `/hooks` 信任）。
-   - **Antigravity 桌面端**：写入 `~/.gemini/config/mcp_config.json`、`~/.gemini/config/skills/zloft-ssh/SKILL.md`，以及可选的 `~/.gemini/config/scripts/zloft_ssh_guard.py` + `~/.gemini/config/hooks.json` 强安检 Hook。
+   - **Antigravity 桌面端**：写入 `~/.gemini/config/mcp_config.json`、`~/.gemini/config/skills/zloft-ssh/SKILL.md`，以及可选的 `~/.gemini/config/hooks.json` 强安检 Hook（与 Codex 共享随包 Node.js 核心，无需 Python）。
    - **WorkBuddy 桌面端**：写入或复制 `mcp.json`（默认 `~/.workbuddy/mcp.json`），重启后在「连接器管理」点「信任」；技能包通过弹窗定位/另存随包 `zloft-ssh.zip` 在 WorkBuddy「技能 → 添加技能 → 上传技能」导入。WorkBuddy 目前不支持本地 `PreToolUse` Hook。
 
 ## 手动配置参考
