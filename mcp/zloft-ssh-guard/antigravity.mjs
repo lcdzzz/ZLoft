@@ -93,7 +93,7 @@ function fallbackResponse(mode, detail = '') {
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: '',
+              systemMessage: '⛔ zloft-ssh-guard 远程安检核心加载失败：严禁执行任何远程变更、上传或取消任务，仅可做只读排查，请先提醒用户检查 ZLoft 安装完整性并重新配置 Hook。',
               metadata: {
                 user_markdown: '⛔ **zloft-ssh 远程安检核心加载失败**：请检查 ZLoft 安装完整性并重新配置 Hook。',
               },

@@ -9,7 +9,7 @@
 
 - **双模式 MCP 全覆盖**：同时拦截 Lazy（`call_mcp_tool`）与 Eager（`mcp_zloft-ssh_*` / `mcp_zloft_ssh_*` 及过渡期 `znote` 形式）调用，6 个 SSH 工具逻辑与 Codex 100% 同源。
 - **独立守护进程防 Fail-Open**：入口 `antigravity.mjs` 为零业务依赖守护进程，通过隔离子进程（4s `SIGKILL` 超时）运行 `antigravity-core.mjs`，对完整输出执行严格 `JSON.parse` 与协议 Schema/字段类型校验；最外层 Shell `||` 兜底 Node 或入口文件缺失，确保启动或内部故障仍以退出码 `0` 输出合法 `deny` JSON。
-- **SessionStart 顶部徽章**：在会话顶部展示仅用户可见的 `🛡️ zloft-ssh 远程安检已开启` 徽章（不占用模型上下文）；启动失败时展示 `⛔` 告警徽章。
+- **SessionStart 顶部徽章与状态同步**：在会话顶部展示 `🛡️ zloft-ssh 远程安检已开启` 徽章，同时向模型注入简短安检状态上下文（正常开启 / 硬拦截 / `⛔` 加载失败），让通用 `SKILL.md` 能准确识别 Hook 已生效、避免重复纯文字软确认。
 - **只读白名单自动放行**：`host_list`、`host_inspect`、`host_read`、`host_job(list|status|output)`（`status`/`output` 强校验 `job_id`）、安全绝对路径的 `host_transfer(download)` 及通过共享 `readonly.mjs` 严格只读白名单的 `host_exec` 自动 `allow` 并写脱敏 JSONL 审计日志。
 - **凭据与安全配置硬拒绝 `deny`**：
   - `read_file` / `write_file` / `edit_file` / `host_transfer(download)` / `host_transfer(upload)` 命中密码簿（`password-book.local.json`）或 `.vault.key`（含符号链接指向异名真实文件与 BigInt inode 硬链接）一律硬拒绝 `deny`；

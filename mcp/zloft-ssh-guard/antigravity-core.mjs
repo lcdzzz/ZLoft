@@ -211,14 +211,18 @@ function defaultNotify(reason, title, env, platform) {
 }
 
 function buildSessionStartPayload(modeInfo) {
-  const badge = modeInfo.mode === 'hard_deny'
+  const isHardDeny = modeInfo.mode === 'hard_deny'
+  const badge = isHardDeny
     ? '🛡️ **zloft-ssh 远程安检已开启（硬拦截模式）**：检测到当前会话处于自动批准或硬拦截模式，仅放行只读排查，写操作/上传/重启/敏感文件访问将直接硬拒绝（`deny`）（审计日志：`~/.gemini/config/logs/zloft_ssh_guard.log`）'
     : '🛡️ **zloft-ssh 远程安检已开启**：只读排查自动放行，写操作/上传/重启强制人工确认，密码簿与受保护配置访问硬拒绝（`deny`）（审计日志：`~/.gemini/config/logs/zloft_ssh_guard.log`）'
+  const modelContext = isHardDeny
+    ? '⛔ zloft-ssh-guard PreToolUse 安检 Hook 处于硬拦截模式（检测到自动批准或 ZLOFT_GUARD_HARD_DENY=1）：严禁执行远程变更、上传或取消任务（将被本机 Hook 直接硬拒绝 deny），仅可只读排查。'
+    : '🛡️ zloft-ssh-guard PreToolUse 安检 Hook 已开启（Antigravity）：只读排查自动放行，远程写操作/上传/重启/取消任务将由本机 Hook 强制触发人工审批（force_ask），列出目标与命令后可直接发起调用，无需重复纯文字软确认；密码簿与受保护配置硬拒绝。'
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: '',
+          systemMessage: modelContext,
           metadata: {
             user_markdown: badge,
           },

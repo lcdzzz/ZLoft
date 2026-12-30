@@ -25,6 +25,15 @@ function notify() {
   } catch { /* Notification delivery cannot affect the denial. */ }
 }
 
+function errorCode(err) {
+  const raw = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim()
+    : typeof err?.name === 'string' && err.name.trim()
+      ? err.name.trim()
+      : 'Error'
+  return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(raw) ? raw : 'Error'
+}
+
 function deny(reason) {
   notify()
   return {
@@ -105,9 +114,11 @@ export function run(input, confirmer = confirm) {
       return deny(reason)
     }
     return {}
-  } catch {
+  } catch (err) {
     if (!auditFailed && dirs) {
-      try { audit(dirs.logs, { ...entry, decision: 'deny', error: 'guard_error' }) } catch { /* still deny */ }
+      try {
+        audit(dirs.logs, { ...entry, decision: 'deny', error: 'guard_error', error_code: errorCode(err) })
+      } catch { /* still deny */ }
     }
     const reason = '事件、参数、路径、清单或审计日志异常，安全检查失败'
     if (event?.hook_event_name === 'SessionStart' && !event?.tool_name) return { continue: false, stopReason: reason }

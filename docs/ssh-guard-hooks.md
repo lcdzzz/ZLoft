@@ -1,5 +1,8 @@
 # SSH 安全安检 Hook 指南（Codex / Antigravity）
 
+> [!TIP]
+> **1 分钟互动动画演示**：想直观体验 **Skill（软约束）**、**MCP 三要素（本地 stdio 进程）**与 **PreToolUse Hook（红灯机械拦截弹窗）**如何协同完成一次线上部署？直接打开 **[在线互动动画演示](https://xueqiu.store/zloft-flow/)**（离线单文件见 [docs/ssh-deploy-demo.html](ssh-deploy-demo.html)）。
+
 ## 为什么仅靠 `SKILL.md` 的「请确认是否执行？」不够？
 
 接入 `zloft-ssh` MCP 后，通用技能 `SKILL.md` 会约束 AI 助手在执行删除、修改、重启、上传等变更前先展示命令并询问用户。但按照业内安全工程标准，**提示词（Prompt / Skill）只属于软约束**：

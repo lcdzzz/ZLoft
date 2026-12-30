@@ -547,3 +547,85 @@ test('SessionStart warns when PreToolUse is missing, untrusted, disabled, or sta
   assert.ok(localError('Bash', { command: `rm -f ~/.codex/logs/${TRUST_STATE_FILE}` }, box))
   assert.ok(fileError(path.join(logs, TRUST_STATE_FILE), true, box))
 })
+
+test('macOS/Linux Bash source code operands avoid false guard_error while preserving strict protections', { skip: windows }, t => {
+  const { box, logs, env, pre, invoke } = fixture(t)
+  write(path.join(box, 'existing.txt'), 'plain file')
+  const heredoc = [
+    "cat <<'EOF' > Sample.java",
+    'class Sample {',
+    '  String sep = " ";',
+    '  String kv = "key=   ";',
+    '  String nul = "\0";',
+    '  String py = "key=\' \'";',
+    '  String mime = "existing.txt/subpath";',
+    '}',
+    'EOF',
+  ].join('\n')
+  allow(invoke(pre('Bash', { command: heredoc })))
+  allow(invoke(pre('Bash', { command: 'python3 -c \'x = " "; key=" "; print(x)\'' })))
+
+  // >255 UTF-8 byte single segments (ASCII and multi-byte UTF-8) and ENOTDIR paths are allowed.
+  const longAscii = 'a'.repeat(300)
+  const longUtf8 = '汉'.repeat(90) // 270 UTF-8 bytes
+  allow(invoke(pre('Bash', { command: `echo "${longAscii}" && echo "${longUtf8}"` })))
+  allow(invoke(pre('Bash', { command: 'rg "existing.txt/subpath" .' })))
+  // Multi-segment path exceeding PATH_MAX triggers ENAMETOOLONG and degrades to lexical classification.
+  const deepPath = Array.from({ length: 30 }, (_, i) => `dir_${i}_${'x'.repeat(80)}`).join('/')
+  allow(invoke(pre('Bash', { command: `echo "${deepPath}"` })))
+
+  // Overlong prefix or ENOTDIR prefix combined with secret/protected filenames must still be denied.
+  for (const command of [
+    `cat "${longAscii}/password-book.local.json"`,
+    `cat "${longAscii}/.vault.key"`,
+    `echo x > "${longAscii}/hooks.json"`,
+    'cat "existing.txt/password-book.local.json"',
+    'echo x > "existing.txt/hooks.json"',
+  ]) denied(invoke(pre('Bash', { command })))
+
+  // Symlinks and hardlinks to secrets remain blocked even alongside benign code tokens.
+  write(path.join(box, '.vault.key'), 'secret')
+  fs.symlinkSync(path.join(box, '.vault.key'), path.join(box, 'soft-secret'))
+  fs.linkSync(path.join(box, '.vault.key'), path.join(box, 'hard-secret'))
+  fs.symlinkSync(path.join(box, '.vault.key'), path.join(box, 'spaced secret link'))
+  for (const linkName of ['soft-secret', 'hard-secret', 'spaced secret link']) {
+    denied(invoke(pre('Bash', { command: `echo " " existing.txt/subpath && cat "${linkName}"` })))
+  }
+
+  // Write / apply_patch with blank or invalid paths must still fail closed with sanitized error_code.
+  const secretMarker = 'TOP_SECRET_MARKER_XYZ'
+  denied(invoke(pre('Write', { file_path: '   ', content: secretMarker })), /安全检查失败/)
+  denied(invoke(pre('Write', { file_path: `bad\0${secretMarker}` })), /安全检查失败/)
+  denied(invoke(pre('apply_patch', { command: '*** Begin Patch\n*** Add File:    \n+hello\n*** End Patch' })), /安全检查失败/)
+  denied(invoke('{invalid json ' + secretMarker), /安全检查失败/)
+
+  const auditRaw = text(path.join(logs, 'zloft_ssh_guard.log'))
+  assert.doesNotMatch(auditRaw, new RegExp(secretMarker))
+  const rows = auditRaw.trim().split('\n').map(JSON.parse)
+  const guardErrors = rows.filter(r => r.error === 'guard_error')
+  assert.ok(guardErrors.some(r => r.tool === 'Write' && r.error_code === 'Error'))
+  assert.ok(guardErrors.some(r => r.tool === 'apply_patch' && r.error_code === 'Error'))
+  assert.ok(guardErrors.some(r => r.tool === 'invalid' && r.error_code === 'SyntaxError'))
+
+  // Permission errors (EACCES / EPERM) during Bash probe must NOT be downgraded and must audit error_code.
+  const saved = { ...process.env }
+  t.after(() => { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved) })
+  Object.assign(process.env, env)
+  const origLstat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    const str = String(file)
+    if (str.endsWith('/deny-eacces')) throw Object.assign(Error('permission denied ' + secretMarker), { code: 'EACCES' })
+    if (str.endsWith('/deny-eperm')) throw Object.assign(Error('operation not permitted ' + secretMarker), { code: 'EPERM' })
+    return origLstat(file, options)
+  })
+  assert.throws(() => localError('Bash', { command: 'cat deny-eacces' }, box), { code: 'EACCES' })
+  assert.throws(() => localError('Bash', { command: 'cat deny-eperm' }, box), { code: 'EPERM' })
+  denied(run(Buffer.from(JSON.stringify(pre('Bash', { command: 'cat deny-eacces' })))), /安全检查失败/)
+  denied(run(Buffer.from(JSON.stringify(pre('Bash', { command: 'cat deny-eperm' })))), /安全检查失败/)
+  const afterPermRaw = text(path.join(logs, 'zloft_ssh_guard.log'))
+  assert.doesNotMatch(afterPermRaw, new RegExp(secretMarker))
+  assert.doesNotMatch(afterPermRaw, /deny-eacces|deny-eperm/)
+  const afterPermRows = afterPermRaw.trim().split('\n').map(JSON.parse)
+  assert.ok(afterPermRows.some(r => r.tool === 'Bash' && r.error === 'guard_error' && r.error_code === 'EACCES'))
+  assert.ok(afterPermRows.some(r => r.tool === 'Bash' && r.error === 'guard_error' && r.error_code === 'EPERM'))
+})

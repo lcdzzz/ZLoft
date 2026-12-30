@@ -4,6 +4,9 @@
 
 ZLoft 将**纯本地文件夹知识库**与**独立服务器资产中心 / 加密密码簿**合二为一，并随包内置 `zloft-ssh` MCP Server、通用运维技能与 `zloft-ssh-guard` 强安检 Hook，让 **Codex、Antigravity、WorkBuddy** 等 AI 桌面端在可控安全边界内协助查阅文档、排查线上服务并维护运维资产。
 
+> [!TIP]
+> **1 分钟互动动画演示**：一图看懂为什么目标服务器 **0 安装**，以及 **Skill / MCP 三要素 / Hook 机械安检**如何配合完成线上部署 → **[立即在线体验动画](https://xueqiu.store/zloft-flow/)**（离线单文件见 [docs/ssh-deploy-demo.html](docs/ssh-deploy-demo.html)）。
+
 > [!IMPORTANT]
 > **AI 助手（Codex / Antigravity / WorkBuddy 等）请直接阅读 [AI 助手下载与接入指引](docs/ai-assistant-guide.md)**：普通用户安装一律从 [GitHub Releases](https://github.com/lcdzzz/ZLoft/releases/latest) 获取正式安装包并核验 `SHA256SUMS.txt`，**禁止克隆源码或本地编译**；配置 SSH MCP 时请主动引导用户启用 [SSH 安全安检 Hook](docs/ssh-guard-hooks.md)。
 
@@ -13,6 +16,7 @@ ZLoft 将**纯本地文件夹知识库**与**独立服务器资产中心 / 加�
 
 | 你想做什么 | 入口 |
 | --- | --- |
+| **1 分钟互动动画演示**（Skill / MCP 三要素 / Hook 全流程） | [在线体验交互动画](https://xueqiu.store/zloft-flow/) · [离线单文件](docs/ssh-deploy-demo.html) |
 | **下载桌面安装包**（macOS / Windows x64） | [最新正式版 Releases](https://github.com/lcdzzz/ZLoft/releases/latest) |
 | **AI 助手下载校验 & 3 步接入指南** | [docs/ai-assistant-guide.md](docs/ai-assistant-guide.md) |
 | **干净卸载 ZLoft（含清理 AI 接入）** | [docs/ai-assistant-guide.md#三干净卸载-zloft含-ai-助手执行指引](docs/ai-assistant-guide.md#三干净卸载-zloft含-ai-助手执行指引) |

@@ -165,6 +165,7 @@ try {
     }).trim(),
   )
   assert.match(agySession.injectSteps[0].systemMessage.metadata.user_markdown, /zloft-ssh 远程安检已开启/)
+  assert.match(agySession.injectSteps[0].systemMessage.systemMessage, /PreToolUse 安检 Hook 已开启/)
   const agyAllow = JSON.parse(
     execFileSync(process.execPath, [bundledAgyGuard], {
       ...opts,

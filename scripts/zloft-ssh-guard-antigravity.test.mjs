@@ -336,7 +336,10 @@ test('Supervisor isolates malformed/concatenated/typed-violation/timeout/partial
     const healthySsCmd = buildHookCommand(process.execPath, spacedEntry, true)
     const ssRun = runShellCommand(healthySsCmd, { env: shellEnv })
     assert.equal(ssRun.status, 0)
-    assert.match(JSON.parse(ssRun.stdout.trim()).injectSteps[0].systemMessage.metadata.user_markdown, /zloft-ssh 远程安检已开启/)
+    const ssParsed = JSON.parse(ssRun.stdout.trim()).injectSteps[0].systemMessage
+    assert.match(ssParsed.metadata.user_markdown, /zloft-ssh 远程安检已开启/)
+    assert.match(ssParsed.systemMessage, /PreToolUse 安检 Hook 已开启/)
+    assert.doesNotMatch(ssParsed.systemMessage, /⛔/)
 
     const healthyPreCmd = buildHookCommand(process.execPath, spacedEntry, false)
     const allowRun = runShellCommand(healthyPreCmd, {
@@ -791,6 +794,7 @@ test('Two-stage SPACE hub parity with hub.ts, multi-workspace hub ambiguity warn
       },
     )
     assert.match(ssOrca.payload.injectSteps[0].systemMessage.metadata.user_markdown, /硬拦截模式/)
+    assert.match(ssOrca.payload.injectSteps[0].systemMessage.systemMessage, /⛔.*硬拦截模式/)
 
     const winUnknown = detectSkipPermissionsMode({}, { env: {}, platform: 'win32' })
     assert.equal(winUnknown.mode, 'unknown')

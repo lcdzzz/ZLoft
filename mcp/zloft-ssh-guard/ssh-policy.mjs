@@ -199,7 +199,7 @@ export function writePendingScript(logs, content) {
   return pendingPath
 }
 
-const AUDIT_FIELDS = ['tool', 'host', 'action', 'direction', 'job_id', 'decision', 'reason_code', 'error']
+const AUDIT_FIELDS = ['tool', 'host', 'action', 'direction', 'job_id', 'decision', 'reason_code', 'error', 'error_code']
 
 function sanitizeAuditEntry(entry) {
   const payload = { time: new Date().toISOString() }

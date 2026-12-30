@@ -55,6 +55,23 @@ function sensitivity(file, cwd) {
   return lexical || real || classify(absolute)
 }
 
+function hasOverlongSegment(file) {
+  return file.replaceAll('\\', '/').split('/').some(segment => Buffer.byteLength(segment, 'utf8') > 255)
+}
+
+function probeShellSensitivity(file, cwd) {
+  const expanded = expand(file)
+  const lexical = classify(expanded)
+  if (lexical === 'secret') return lexical
+  if (hasOverlongSegment(expanded)) return lexical
+  try {
+    return sensitivity(file, cwd)
+  } catch (error) {
+    if (['ENAMETOOLONG', 'ENOTDIR', 'EINVAL'].includes(error?.code)) return lexical
+    throw error
+  }
+}
+
 export function fileError(file, write, cwd = process.cwd()) {
   const kind = sensitivity(file, cwd)
   if (kind === 'secret') return '禁止读取或修改密码簿和密钥文件'
@@ -153,16 +170,16 @@ function shellError(command, cwd, tool) {
   for (const [part] of command.matchAll(/"[^"]*"|'[^']*'|[^\s"'<>;&|()]+/g)) {
     const token = part.replace(/^['"]|['"]$/g, '')
     const windows = process.platform === 'win32'
-    const operand = windows ? token.replace(/^[^\\/=]*=/, '').trim() : token.replace(/^.*?=/, '')
+    const operand = (windows ? token.replace(/^[^\\/=]*=/, '') : token.replace(/^.*?=/, '')).trim()
     // Check device prefixes before the '?' wildcard filter. Never probe a UNC share.
     if (windows && /^[\\/]{2}/.test(operand)) {
       if (/^[\\/]{2}(?:\s+[^\\/]*)?$/.test(operand)) continue // "// TODO" has no share
       return '禁止访问网络或设备路径'
     }
-    if (!operand || /[*?$%\n]/.test(operand) || operand.startsWith('-') || operand.length > 4096) continue
+    if (!operand || /[*?$%\n\0]/.test(operand) || operand.startsWith('-') || operand.length > 4096) continue
     const file = windows ? windowsShellPath(operand) : operand
     if (!file) continue
-    const kind = sensitivity(file, cwd)
+    const kind = probeShellSensitivity(file, cwd)
     if (kind === 'secret') return '命令涉及密码簿或密钥'
     guarded ||= !!kind
   }
