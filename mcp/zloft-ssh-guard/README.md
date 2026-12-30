@@ -2,7 +2,7 @@
 
 本地同步命令 Hook，使用 Node.js 22.15+ 内置模块。支持 macOS 和 Windows。安装 Hook 无需 npm 安装、Python 或额外的 Unix shell。SSH 服务需另按 [MCP 接入说明](../ssh-server/README.md) 构建和注册；普通用户也可以直接在 ZLoft 桌面端 **「接入 AI 助手」** 中勾选安装。
 
-> 若使用 **Antigravity**，请改用 Python 版：[antigravity/README.md](antigravity/README.md)。
+> 若使用 **Antigravity**，请改用同目录下的共享 Node.js 守护入口 `antigravity.mjs`：[antigravity/README.md](antigravity/README.md)。
 > 关于为什么仅靠 `SKILL.md` 提示词确认不够以及双端方案对比，详见 [docs/ssh-guard-hooks.md](../../docs/ssh-guard-hooks.md)。
 
 ## 安装与信任

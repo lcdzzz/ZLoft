@@ -61,9 +61,11 @@ function stateBadge(state: string): { label: string; tone: 'ok' | 'info' | 'warn
 export default function AgentSetupDialog({
   onClose,
   onToast,
+  onOpenUninstall,
 }: {
   onClose: () => void
   onToast: (message: string) => void
+  onOpenUninstall?: () => void
 }) {
   const [tab, setTab] = useState<SetupTab>('codex')
   const [workbuddyTarget, setWorkbuddyTarget] = useState<WorkbuddyTarget | null>(null)
@@ -119,7 +121,12 @@ export default function AgentSetupDialog({
     setInstallHook(activeClient.canAutoWriteHook)
     setShowHookPreview(activeClient.hookState === 'configured_conflict' || activeClient.hookState === 'invalid_file')
     setShowRawFields(activeClient.mcpState === 'configured_conflict' || activeClient.mcpState === 'invalid_file')
-  }, [activeClient?.client, activeClient?.snapshotFingerprint])
+  }, [
+    activeClient?.client,
+    activeClient?.snapshotFingerprint,
+    activeClient?.hookState,
+    activeClient?.canAutoWriteHook,
+  ])
 
   async function copyText(key: string, text: string, label: string) {
     try {
@@ -627,6 +634,19 @@ export default function AgentSetupDialog({
                 </div>
 
                 <div className="dialog-actions">
+                  {onOpenUninstall && (
+                    <button
+                      type="button"
+                      className="secondary sh-btn-sm"
+                      style={{ marginRight: 'auto' }}
+                      onClick={() => {
+                        onClose()
+                        onOpenUninstall()
+                      }}
+                    >
+                      卸载 ZLoft…
+                    </button>
+                  )}
                   <button type="button" className="secondary" onClick={onClose}>关闭</button>
                   <button
                     type="button"

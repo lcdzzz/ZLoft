@@ -3,17 +3,17 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py --session-start",
+        "command": "out=$('/usr/local/bin/node' '/path/to/zloft/mcp/zloft-ssh-guard/antigravity.mjs' --session-start 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '%s\\n' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"\",\"metadata\":{\"user_markdown\":\"⛔ **zloft-ssh 远程安检启动失败**：Node 或安检脚本不可用，请检查 ZLoft 安装并重新配置 Hook。\"}}}]}'",
         "timeout": 5
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|read_file|write_file|edit_file",
+        "matcher": "call_mcp_tool|mcp_.*|read_file|write_file|edit_file",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py",
+            "command": "out=$('/usr/local/bin/node' '/path/to/zloft/mcp/zloft-ssh-guard/antigravity.mjs' 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"ZLoft SSH 安检启动失败（Node 或安检脚本不可用），已拒绝执行，请检查 ZLoft 安装。\"}'",
             "timeout": 5
           }
         ]

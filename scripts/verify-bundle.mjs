@@ -19,7 +19,10 @@ const sourceCodexGuard = fs
   .readFileSync(path.resolve('mcp/zloft-ssh-guard/guard.mjs'), 'utf8')
   .replace(/\r\n/g, '\n')
 const sourceAgyGuard = fs
-  .readFileSync(path.resolve('mcp/zloft-ssh-guard/antigravity/zloft_ssh_guard.py'), 'utf8')
+  .readFileSync(path.resolve('mcp/zloft-ssh-guard/antigravity.mjs'), 'utf8')
+  .replace(/\r\n/g, '\n')
+const sourceLegacyPyFixture = fs
+  .readFileSync(path.resolve('scripts/fixtures/legacy-zloft-ssh-guard.py'), 'utf8')
   .replace(/\r\n/g, '\n')
 
 const tmp = path.resolve('.tooling/tmp')
@@ -41,6 +44,7 @@ const env = {
     : {}),
   HOME: box,
   TMPDIR: box,
+  ZLOFT_UNINSTALL_SKIP_SYSTEM_STATE: '1',
   PATH: [
     path.dirname(process.execPath),
     ...(windows ? [path.join(process.env.SystemRoot, 'System32')] : ['/usr/bin', '/bin']),
@@ -93,15 +97,42 @@ try {
   assert.deepEqual(zipEntries, ['zloft-ssh/SKILL.md'])
   assert.equal((await zip.file('zloft-ssh/SKILL.md').async('string')).replace(/\r\n/g, '\n'), sourceSkill)
 
-  // Verify bundled PreToolUse security hooks (Codex + Antigravity)
-  const bundledCodexGuard = path.join(pkg, 'hooks/zloft-ssh-guard/guard.mjs')
-  const bundledAgyGuard = path.join(pkg, 'hooks/antigravity/zloft_ssh_guard.py')
-  for (const rel of ['guard.mjs', 'confirm.mjs', 'details.mjs', 'local.mjs', 'readonly.mjs', 'trust.mjs']) {
-    assert(fs.existsSync(path.join(pkg, 'hooks/zloft-ssh-guard', rel)), `Missing bundled Codex hook file: ${rel}`)
+  // Verify bundled PreToolUse security hooks (shared Node.js core for Codex + Antigravity)
+  const bundledHookDir = path.join(pkg, 'hooks/zloft-ssh-guard')
+  const bundledCodexGuard = path.join(bundledHookDir, 'guard.mjs')
+  const bundledAgyGuard = path.join(bundledHookDir, 'antigravity.mjs')
+  const expectedHookFiles = [
+    'guard.mjs',
+    'antigravity.mjs',
+    'antigravity-core.mjs',
+    'antigravity-context.mjs',
+    'ssh-policy.mjs',
+    'confirm.mjs',
+    'details.mjs',
+    'local.mjs',
+    'readonly.mjs',
+    'trust.mjs',
+    'install.mjs',
+    'antigravity/install.mjs',
+  ]
+  for (const rel of expectedHookFiles) {
+    const bundledFile = path.join(bundledHookDir, rel)
+    const srcFile = path.resolve('mcp/zloft-ssh-guard', rel)
+    assert(fs.existsSync(bundledFile), `Missing bundled hook file: ${rel}`)
+    assert.equal(
+      fs.readFileSync(bundledFile, 'utf8').replace(/\r\n/g, '\n'),
+      fs.readFileSync(srcFile, 'utf8').replace(/\r\n/g, '\n'),
+      `Bundled hook file content mismatch: ${rel}`,
+    )
   }
-  assert(fs.existsSync(bundledAgyGuard), 'Missing bundled Antigravity hook script')
+  assert(!fs.existsSync(path.join(pkg, 'hooks/antigravity/zloft_ssh_guard.py')), 'Legacy Python guard must not exist in bundle')
   assert.equal(fs.readFileSync(bundledCodexGuard, 'utf8').replace(/\r\n/g, '\n'), sourceCodexGuard)
   assert.equal(fs.readFileSync(bundledAgyGuard, 'utf8').replace(/\r\n/g, '\n'), sourceAgyGuard)
+  if (!windows) {
+    const bundledMacUninstall = path.join(pkg, 'uninstall-macos.command')
+    assert(fs.existsSync(bundledMacUninstall), 'Missing bundled macOS uninstall script')
+    assert((fs.statSync(bundledMacUninstall).mode & 0o111) !== 0, 'macOS uninstall script must be executable')
+  }
 
   console.log(binary, entry, 'skill+zip+hooks verified')
   // Reject accidental imports from the checkout even though the sandbox lives below it.
@@ -112,6 +143,66 @@ try {
       JSON.stringify(pkg + path.sep) +
       ")) throw Error('external module: '+r.url);return r} })",
   )
+  const isolatedHookEnv = {
+    ...env,
+    ZLOFT_GUARD_NO_NOTIFY: '1',
+    NODE_OPTIONS: '--import ' + JSON.stringify(pathToFileURL(guard).href),
+  }
+
+  // Real runtime check of bundled Antigravity Supervisor (--self-test, SessionStart, PreToolUse allow & secret deny)
+  const agySelfTest = JSON.parse(
+    execFileSync(process.execPath, [bundledAgyGuard, '--self-test'], {
+      ...opts,
+      env: isolatedHookEnv,
+    }).trim(),
+  )
+  assert.deepEqual(agySelfTest, { ok: true, protocol: 'zloft-ssh-guard', version: 1 })
+  const agySession = JSON.parse(
+    execFileSync(process.execPath, [bundledAgyGuard, '--session-start'], {
+      ...opts,
+      env: isolatedHookEnv,
+      input: '',
+    }).trim(),
+  )
+  assert.match(agySession.injectSteps[0].systemMessage.metadata.user_markdown, /zloft-ssh 远程安检已开启/)
+  const agyAllow = JSON.parse(
+    execFileSync(process.execPath, [bundledAgyGuard], {
+      ...opts,
+      env: isolatedHookEnv,
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'zloft-ssh', ToolName: 'host_list', Arguments: {} } },
+      }),
+    }).trim(),
+  )
+  assert.equal(agyAllow.decision, 'allow')
+  const agyDenySecret = JSON.parse(
+    execFileSync(process.execPath, [bundledAgyGuard], {
+      ...opts,
+      env: isolatedHookEnv,
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'read_file', args: { Path: path.join(box, '.zloft/password-book.local.json') } },
+      }),
+    }).trim(),
+  )
+  assert.equal(agyDenySecret.decision, 'deny')
+
+  // Real runtime check of bundled Codex guard (PreToolUse secret deny)
+  const codexDenySecret = JSON.parse(
+    execFileSync(process.execPath, [bundledCodexGuard], {
+      ...opts,
+      env: isolatedHookEnv,
+      input: JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'read_file',
+        tool_input: { path: path.join(box, '.zloft/.vault.key') },
+        cwd: box,
+      }),
+    }).trim(),
+  )
+  assert.equal(codexDenySecret.hookSpecificOutput.permissionDecision, 'deny')
+  console.log('Bundled Codex & Antigravity Node hooks runtime verified in isolation.')
   const nodeArgs = ['--import', pathToFileURL(guard).href, entry]
   mock = await startMockSshServer({
     hostKeyPem: generateTestHostKeyPair().privateKey,
@@ -172,6 +263,115 @@ try {
   assert.equal(repeat.hostKeyStatus, 'matched')
   console.log('Rust -> packaged Node --probe', repeat.ok, repeat.hostKeyStatus)
   assert(!fs.existsSync(path.join(box, 'Library/WebKit/com.zloft.desktop')))
+
+  // Verify bundled native --uninstall CLI in complete isolation (never touches host home).
+  fs.mkdirSync(path.join(box, '.codex/logs'), { recursive: true })
+  fs.writeFileSync(
+    path.join(box, '.codex/config.toml'),
+    'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "echo"\n\n[mcp_servers.zloft-ssh]\ncommand = "node"\nargs = ["index.js"]\n',
+  )
+  fs.writeFileSync(
+    path.join(box, '.codex/hooks.json'),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: 'echo ok', statusMessage: 'keep' }] }],
+        PreToolUse: [
+          {
+            matcher: '.*',
+            hooks: [{ type: 'command', command: 'node zloft-ssh-guard/guard.mjs', statusMessage: 'zloft-ssh-guard', onFailure: 'block' }],
+          },
+        ],
+      },
+    }),
+  )
+  fs.mkdirSync(path.join(box, '.gemini/config/scripts'), { recursive: true })
+  fs.mkdirSync(path.join(box, '.gemini/config/skills/zloft-ssh'), { recursive: true })
+  fs.writeFileSync(
+    path.join(box, '.gemini/config/mcp_config.json'),
+    JSON.stringify({ mcpServers: { keep: { command: 'py' }, 'zloft-ssh': { command: 'node' } } }),
+  )
+  const officialAgySessionCmd = windows
+    ? `""${process.execPath}" "${bundledAgyGuard}" --session-start || echo {"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"ZLoft SSH guard failed to start. Please check ZLoft installation."}}}]}"`
+    : `out=$('${process.execPath}' '${bundledAgyGuard}' --session-start 2>/dev/null) && [ -n "$out" ] && printf '%s\\n' "$out" || printf '%s\\n' '{"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"⛔ **zloft-ssh 远程安检启动失败**：Node 或安检脚本不可用，请检查 ZLoft 安装并重新配置 Hook。"}}}]}'`
+  const officialAgyPreCmd = windows
+    ? `""${process.execPath}" "${bundledAgyGuard}" || echo {"decision":"deny","reason":"ZLoft SSH guard failed to start. Please check ZLoft installation."}"`
+    : `out=$('${process.execPath}' '${bundledAgyGuard}' 2>/dev/null) && [ -n "$out" ] && printf '%s\\n' "$out" || printf '%s\\n' '{"decision":"deny","reason":"ZLoft SSH 安检启动失败（Node 或安检脚本不可用），已拒绝执行，请检查 ZLoft 安装。"}'`
+  fs.writeFileSync(
+    path.join(box, '.gemini/config/hooks.json'),
+    JSON.stringify({
+      'host-connector-guard': {},
+      'zloft-ssh-guard': {
+        SessionStart: [{ type: 'command', command: officialAgySessionCmd, timeout: 5 }],
+        PreToolUse: [
+          {
+            matcher: 'call_mcp_tool|mcp_.*|read_file|write_file|edit_file',
+            hooks: [{ type: 'command', command: officialAgyPreCmd, timeout: 5 }],
+          },
+        ],
+      },
+    }),
+  )
+  fs.writeFileSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py'), sourceLegacyPyFixture)
+  fs.writeFileSync(path.join(box, '.gemini/config/skills/zloft-ssh/SKILL.md'), sourceSkill)
+  fs.mkdirSync(path.join(box, '.agents/skills/zloft-ssh'), { recursive: true })
+  fs.writeFileSync(path.join(box, '.agents/skills/zloft-ssh/SKILL.md'), sourceSkill)
+  const userNotes = path.join(box, 'my-notes')
+  fs.mkdirSync(userNotes, { recursive: true })
+  fs.writeFileSync(path.join(userNotes, 'keep.md'), '# User notes')
+
+  const plan = JSON.parse(run(binary, '--uninstall', '--dry-run', '--json'))
+  assert.equal(plan.appVersion, expectedVersion)
+  assert.equal(plan.serverHubHasUserData, true)
+  assert(plan.items.some((i) => i.id === 'codex-hook' && i.willRemove))
+  assert(plan.items.some((i) => i.id === 'server-hub' && !i.willRemove))
+
+  const cleanReport = JSON.parse(run(binary, '--uninstall', '--yes', '--json'))
+  assert.equal(cleanReport.ok, true)
+  assert(!fs.readFileSync(path.join(box, '.codex/config.toml'), 'utf8').includes('zloft-ssh'))
+  assert(fs.readFileSync(path.join(box, '.codex/config.toml'), 'utf8').includes('[mcp_servers.other]'))
+  const codexHooksAfter = JSON.parse(fs.readFileSync(path.join(box, '.codex/hooks.json'), 'utf8'))
+  assert.equal(codexHooksAfter.hooks.SessionStart.length, 1)
+  assert.equal(codexHooksAfter.hooks.PreToolUse, undefined)
+  assert(!fs.existsSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py')))
+  const agyHooksAfter = JSON.parse(fs.readFileSync(path.join(box, '.gemini/config/hooks.json'), 'utf8'))
+  assert(Object.hasOwn(agyHooksAfter, 'host-connector-guard'))
+  assert(!Object.hasOwn(agyHooksAfter, 'zloft-ssh-guard'))
+
+  // Verify protective preservation: mixed custom handler + modified .py must stay with ok=true
+  fs.mkdirSync(path.join(box, '.gemini/config/scripts'), { recursive: true })
+  fs.writeFileSync(
+    path.join(box, '.gemini/config/hooks.json'),
+    JSON.stringify({
+      'host-connector-guard': {},
+      'zloft-ssh-guard': {
+        SessionStart: [
+          { type: 'command', command: 'python3 ~/.gemini/config/scripts/zloft_ssh_guard.py --session-start', timeout: 5 },
+          { type: 'command', command: 'echo user-custom', timeout: 5 },
+        ],
+      },
+    }),
+  )
+  fs.writeFileSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py'), sourceLegacyPyFixture)
+  const customKeepReport = JSON.parse(run(binary, '--uninstall', '--yes', '--json'))
+  assert.equal(customKeepReport.ok, true, 'Protective skip must keep uninstall ok=true')
+  assert(fs.existsSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py')), 'Official .py still referenced by preserved custom hook must remain')
+  assert(JSON.parse(fs.readFileSync(path.join(box, '.gemini/config/hooks.json'), 'utf8'))['zloft-ssh-guard'])
+
+  fs.writeFileSync(path.join(box, '.gemini/config/hooks.json'), JSON.stringify({ 'host-connector-guard': {} }))
+  fs.writeFileSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py'), sourceLegacyPyFixture + '\n# custom edit\n')
+  const modifiedKeepReport = JSON.parse(run(binary, '--uninstall', '--yes', '--json'))
+  assert.equal(modifiedKeepReport.ok, true)
+  assert(fs.existsSync(path.join(box, '.gemini/config/scripts/zloft_ssh_guard.py')), 'Modified .py must remain preserved')
+
+  assert(!fs.existsSync(path.join(box, '.agents/skills/zloft-ssh')))
+  assert(fs.existsSync(path.join(hub, 'servers/loop.md')), 'Non-empty ~/.zloft must be preserved by default')
+  assert(fs.existsSync(path.join(userNotes, 'keep.md')), 'User notes must never be removed')
+
+  const purgeReport = JSON.parse(run(binary, '--uninstall', '--yes', '--purge-data', '--json'))
+  assert.equal(purgeReport.ok, true)
+  assert(!fs.existsSync(hub), '--purge-data must remove ~/.zloft cleanly')
+  assert(fs.existsSync(path.join(userNotes, 'keep.md')), 'User notes must still remain intact after --purge-data')
+  console.log('Bundled native --uninstall CLI verified (clean + purge-data + user data safety).')
   console.log('No WebView. No MCP environment overrides. All runtime modules inside app.')
 } catch (err) {
   console.log('VERIFY_BUNDLE_FAILED:', {

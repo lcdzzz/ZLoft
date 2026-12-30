@@ -32,7 +32,7 @@
 | 客户端 | 强安检 Hook 实现 | 运行依赖 | 变更拦截方式 | 详情文档 |
 | --- | --- | --- | --- | --- |
 | **Codex 桌面端 / CLI**（0.177.1+） | `mcp/zloft-ssh-guard/`（Node.js） | Node.js 22.15+（无需 Python） | 本机系统置顶确认弹窗（macOS AppleScript / Windows WinForms），默认焦点在「拒绝」；`SessionStart` 自动核查 `/hooks` 信任状态 | [Codex 版文档](../mcp/zloft-ssh-guard/README.md) |
-| **Antigravity 桌面端 / CLI** | `mcp/zloft-ssh-guard/antigravity/`（Python 3） | Python 3 标准库（零第三方依赖） | 原生 `force_ask` 审批卡片 + `SessionStart` 顶部徽章；检测到 `--dangerously-skip-permissions` 或 `ZLOFT_GUARD_HARD_DENY=1` 自动升级为硬拒绝 `deny` | [Antigravity 版文档](../mcp/zloft-ssh-guard/antigravity/README.md) |
+| **Antigravity 桌面端 / CLI** | `mcp/zloft-ssh-guard/antigravity.mjs`（共享 Node.js 核心 + 独立守护进程） | Node.js 22.15+（无需 Python） | 覆盖 Lazy (`call_mcp_tool`) + Eager (`mcp_*`) 路由；密码簿与受保护配置硬拒绝 `deny`；合法远程变更触发原生 `force_ask` 审批卡片；`ZLOFT_GUARD_HARD_DENY=1` 或自动批准模式升级 `deny` | [Antigravity 版文档](../mcp/zloft-ssh-guard/antigravity/README.md) |
 | **WorkBuddy 桌面端** | 暂不支持本地 `PreToolUse` Hook | — | WorkBuddy 当前无公开的本地 `PreToolUse` Hook 拦截接口；请务必保持 WorkBuddy 工具审批确认开启，生产主机优先配只读账号 | — |
 
 ---
@@ -60,7 +60,7 @@ node mcp/zloft-ssh-guard/install.mjs --status
 
 安装后运行 `codex`，输入 `/hooks` 审阅并信任 `SessionStart` 与 `PreToolUse`，退出并新开会话。若 Windows 下 Codex 实际回退到 `cmd.exe`，安装命令末尾加 `--shell=cmd`。完整说明见 [mcp/zloft-ssh-guard/README.md](../mcp/zloft-ssh-guard/README.md)。
 
-#### Antigravity 版（macOS / Linux / Windows）
+#### Antigravity 版（macOS / Linux / Windows，无需 Python）
 
 ```bash
 node mcp/zloft-ssh-guard/antigravity/install.mjs --install --dry-run
@@ -68,7 +68,7 @@ node mcp/zloft-ssh-guard/antigravity/install.mjs --install
 node mcp/zloft-ssh-guard/antigravity/install.mjs --status
 ```
 
-安装器会将 `zloft_ssh_guard.py` 复制到 `~/.gemini/config/scripts/zloft_ssh_guard.py` 并安全合并 `~/.gemini/config/hooks.json`（保留 `host-connector-guard` 等其他 Hook）。如需显式指定 Python 3 路径，追加 `--python=/path/to/python3`。完整说明见 [mcp/zloft-ssh-guard/antigravity/README.md](../mcp/zloft-ssh-guard/antigravity/README.md)。
+安装器会自检共享 Node.js 核心（`antigravity.mjs --self-test`）并安全合并 `~/.gemini/config/hooks.json`（保留 `host-connector-guard` 等其他 Hook；若已存在旧版 `zloft_ssh_guard.py` 配置会保守保留并提示迁移）。如需显式指定 Node 22.15+ 路径，追加 `--node=/path/to/node`。完整说明见 [mcp/zloft-ssh-guard/antigravity/README.md](../mcp/zloft-ssh-guard/antigravity/README.md)。
 
 ---
 
@@ -83,6 +83,8 @@ node mcp/zloft-ssh-guard/antigravity/install.mjs --status
 ## 安全边界说明
 
 Hook 是客户端调用链上的重要防线，但**不能替代操作系统与 SSH 层的最小权限治理**：
-- 客户端绕过 Hook 的通道（如已打开终端的交互输入、其他未装 Hook 的客户端或任意自定义脚本 I/O）不受本 Hook 约束。
-- 远端命令的 shell 别名、符号链接替换或复杂动态拼接无法靠纯静态词法分析 100% 识别（本 Hook 采用严格只读白名单 + 未知一律拦的 fail-closed 策略）。
+- 客户端绕过 Hook 的通道（如已打开终端的交互输入、Antigravity 中不拦截的本地 `run_command`、其他未装 Hook 的客户端或任意自定义脚本 I/O）不受本 Hook 约束。
+- Antigravity 用户级 `hooks.json` 在宿主外部因超时强杀（`SIGKILL`）时原生为 fail-open；本方案通过 4s 内部隔离超时（`SIGKILL`）+ 独立守护进程严格 JSON 校验 + 外层 Shell `||` 启动兜底将用户级 Hook 防护做到协议上限，但应用被移动/卸载后请重新写入或卸载清理配置。
+- Windows 下无 `ps` 进程树且默认依赖用户目录 ACL（无法提供与 Unix `O_NOFOLLOW`/`0o600` 完全等价的文件锁权限）；Windows 下无法判断自动批准模式时默认保持 `force_ask`，如需强制硬拦截请显式设置 `ZLOFT_GUARD_HARD_DENY=1`。
+- 远端命令的 shell 别名、符号链接替换、动态拼接或部分扩展参数（如 `kubectl --server/-s/--proxy-url`）无法靠纯静态词法分析 100% 识别（本 Hook 采用与 Codex 共享的严格只读白名单 + 未知一律拦策略）。
 - 请始终结合最小权限 SSH 账号、`strict` / `tofu` 主机指纹核验与本机凭据文件权限使用。

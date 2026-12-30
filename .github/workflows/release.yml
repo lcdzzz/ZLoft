@@ -93,21 +93,25 @@ jobs:
       - name: Run Rust tests
         run: npm run desktop:test
 
-      - name: Verify AI assistant guide Windows PowerShell download snippet syntax
+      - name: Verify AI assistant guide Windows PowerShell snippets syntax
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $guide = Get-Content -Raw -LiteralPath 'docs/ai-assistant-guide.md'
-          $match = [regex]::Match($guide, '(?s)```powershell\r?\n(.*?)\r?\n```')
-          if (-not $match.Success) { throw 'No powershell block found in docs/ai-assistant-guide.md' }
-          $script = $match.Groups[1].Value
-          $tokens = $null
-          $errors = $null
-          $null = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors)
-          if ($errors -and $errors.Count -gt 0) {
-            throw "PowerShell syntax errors in docs/ai-assistant-guide.md: $($errors | Out-String)"
+          $matches = [regex]::Matches($guide, '(?s)```powershell\r?\n(.*?)\r?\n```')
+          if ($matches.Count -lt 1) { throw 'No powershell block found in docs/ai-assistant-guide.md' }
+          $idx = 0
+          foreach ($match in $matches) {
+            $idx++
+            $script = $match.Groups[1].Value
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              throw "PowerShell syntax errors in block #$idx of docs/ai-assistant-guide.md: $($errors | Out-String)"
+            }
           }
-          Write-Host "docs/ai-assistant-guide.md PowerShell block parsed cleanly ($($script.Length) chars)."
+          Write-Host "docs/ai-assistant-guide.md: all $($matches.Count) PowerShell block(s) parsed cleanly."
 
       - name: Build Windows NSIS installer
         if: runner.os == 'Windows'
@@ -172,6 +176,77 @@ jobs:
           New-Item -ItemType Directory -Force release-artifacts | Out-Null
           Copy-Item -LiteralPath $installers[0].FullName -Destination "release-artifacts/ZLoft-$env:GITHUB_REF_NAME-${{ matrix.arch }}-setup.exe"
 
+          # End-to-end verification of Windows NSIS uninstall.exe + NSIS_HOOK_PREUNINSTALL cleanup
+          $uninst = Join-Path $dest 'uninstall.exe'
+          if (-not (Test-Path -LiteralPath $uninst -PathType Leaf)) {
+            throw "Expected NSIS uninstaller not found at: $uninst"
+          }
+          $sandboxHome = Join-Path $env:GITHUB_WORKSPACE '.tooling\tmp\win-uninstall-home'
+          if (Test-Path -LiteralPath $sandboxHome) { Remove-Item -LiteralPath $sandboxHome -Recurse -Force }
+          New-Item -ItemType Directory -Force (Join-Path $sandboxHome '.codex\logs') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $sandboxHome '.gemini\config\scripts') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $sandboxHome '.agents\skills\zloft-ssh') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $sandboxHome '.zloft\servers') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $sandboxHome 'user-notes') | Out-Null
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.codex\config.toml') -Value "model = `"gpt-5`"`r`n`r`n[mcp_servers.other]`r`ncommand = `"echo`"`r`n`r`n[mcp_servers.zloft-ssh]`r`ncommand = `"node`"`r`nargs = [`"index.js`"]`r`n" -Encoding UTF8
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.codex\hooks.json') -Value '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi","statusMessage":"keep"}]}],"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"node zloft-ssh-guard/guard.mjs","statusMessage":"zloft-ssh-guard","onFailure":"block"}]}]}}' -Encoding UTF8
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.gemini\config\mcp_config.json') -Value '{"mcpServers":{"keep":{"command":"py"},"zloft-ssh":{"command":"node"}}}' -Encoding UTF8
+          $agyHookJson = @{
+            'host-connector-guard' = @{}
+            'zloft-ssh-guard' = @{
+              SessionStart = @(@{
+                type = 'command'
+                command = '""C:\Program Files\nodejs\node.exe" "C:\Users\Demo\ZLoft\resources\mcp-ssh-server\hooks\zloft-ssh-guard\antigravity.mjs" --session-start || echo {"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"ZLoft SSH guard failed to start. Please check ZLoft installation."}}}]}"'
+                timeout = 5
+              })
+              PreToolUse = @(@{
+                matcher = 'call_mcp_tool|mcp_.*|read_file|write_file|edit_file'
+                hooks = @(@{
+                  type = 'command'
+                  command = '""C:\Program Files\nodejs\node.exe" "C:\Users\Demo\ZLoft\resources\mcp-ssh-server\hooks\zloft-ssh-guard\antigravity.mjs" || echo {"decision":"deny","reason":"ZLoft SSH guard failed to start. Please check ZLoft installation."}"'
+                  timeout = 5
+                })
+              })
+            }
+          } | ConvertTo-Json -Depth 10 -Compress
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.gemini\config\hooks.json') -Value $agyHookJson -Encoding UTF8
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'scripts\fixtures\legacy-zloft-ssh-guard.py') -Destination (Join-Path $sandboxHome '.gemini\config\scripts\zloft_ssh_guard.py') -Force
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.agents\skills\zloft-ssh\SKILL.md') -Value "---`nname: zloft-ssh`n---`n" -Encoding UTF8
+          Set-Content -LiteralPath (Join-Path $sandboxHome '.zloft\servers\demo.md') -Value "---`nid: demo`n---`n" -Encoding UTF8
+          Set-Content -LiteralPath (Join-Path $sandboxHome 'user-notes\keep.md') -Value "# Keep user notes" -Encoding UTF8
+
+          $prevUserProfile = $env:USERPROFILE
+          $prevHome = $env:HOME
+          try {
+            $env:USERPROFILE = $sandboxHome
+            $env:HOME = $sandboxHome
+            $uProc = Start-Process -FilePath $uninst -ArgumentList "/S", "/DELETEAPPDATA", "_?=$dest" -Wait -PassThru
+            if ($uProc.ExitCode -ne 0) {
+              throw "NSIS silent uninstall failed with exit code $($uProc.ExitCode)"
+            }
+          } finally {
+            $env:USERPROFILE = $prevUserProfile
+            $env:HOME = $prevHome
+          }
+
+          if (Test-Path -LiteralPath $exe) { throw "zloft.exe still exists after NSIS uninstall" }
+          $codexTomlAfter = Get-Content -Raw -LiteralPath (Join-Path $sandboxHome '.codex\config.toml')
+          if ($codexTomlAfter -match 'zloft-ssh') { throw "zloft-ssh remained in Codex config.toml after uninstall" }
+          if ($codexTomlAfter -notmatch 'mcp_servers\.other') { throw "Unrelated Codex MCP entry was lost during uninstall" }
+          $codexHooksAfter = Get-Content -Raw -LiteralPath (Join-Path $sandboxHome '.codex\hooks.json') | ConvertFrom-Json
+          if ($codexHooksAfter.hooks.PreToolUse) { throw "zloft-ssh-guard PreToolUse hook remained after uninstall" }
+          if (-not $codexHooksAfter.hooks.SessionStart) { throw "Unrelated Codex SessionStart hook was lost" }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome '.gemini\config\scripts\zloft_ssh_guard.py')) { throw "zloft_ssh_guard.py remained after uninstall" }
+          $agyHooksAfter = Get-Content -Raw -LiteralPath (Join-Path $sandboxHome '.gemini\config\hooks.json') | ConvertFrom-Json
+          if ($agyHooksAfter.'zloft-ssh-guard') { throw "zloft-ssh-guard remained in Antigravity hooks.json after uninstall" }
+          if (-not $agyHooksAfter.'host-connector-guard') { throw "Unrelated Antigravity hook was lost during uninstall" }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome '.agents\skills\zloft-ssh')) { throw "Shared skill remained after uninstall" }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome '.zloft')) { throw "~/.zloft remained after /DELETEAPPDATA uninstall" }
+          if (-not (Test-Path -LiteralPath (Join-Path $sandboxHome 'user-notes\keep.md'))) { throw "User notes were touched!" }
+          if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+          Remove-Item -LiteralPath $sandboxHome -Recurse -Force
+          Write-Host "Windows NSIS clean uninstall verified end-to-end."
+
       - name: Build macOS arm64 application bundle
         if: runner.os == 'macOS'
         run: npm run desktop:build -- --target aarch64-apple-darwin
@@ -202,7 +277,12 @@ jobs:
           test -f "${RES}/skills/zloft-ssh/SKILL.md"
           test -f "${RES}/skills/zloft-ssh.zip"
           test -f "${RES}/hooks/zloft-ssh-guard/guard.mjs"
-          test -f "${RES}/hooks/antigravity/zloft_ssh_guard.py"
+          test -f "${RES}/hooks/zloft-ssh-guard/antigravity.mjs"
+          test -f "${RES}/hooks/zloft-ssh-guard/antigravity-core.mjs"
+          test -f "${RES}/hooks/zloft-ssh-guard/antigravity-context.mjs"
+          test -f "${RES}/hooks/zloft-ssh-guard/ssh-policy.mjs"
+          test ! -f "${RES}/hooks/antigravity/zloft_ssh_guard.py"
+          test -x "${RES}/uninstall-macos.command"
           node -e "const p=require('./'+process.argv[1]); if (p.version !== process.argv[2]) process.exit(1)" "${RES}/package.json" "${TAG_VERSION}"
 
       - name: Package macOS release archives (arm64 & x64)
@@ -231,9 +311,11 @@ jobs:
             # Package .app into a macOS-safe zip preserving bundle metadata and symlinks
             ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
 
-            # Build a clean compressed .dmg with Applications symlink (no Finder AppleScript dependency)
+            # Build a clean compressed .dmg with Applications symlink and uninstaller (no Finder AppleScript dependency)
             cp -R "${APP_PATH}" "${DMG_STAGE}/ZLoft.app"
             ln -s /Applications "${DMG_STAGE}/Applications"
+            cp "scripts/uninstall-macos.command" "${DMG_STAGE}/Uninstall ZLoft.command"
+            chmod +x "${DMG_STAGE}/Uninstall ZLoft.command"
             hdiutil create \
               -volname "ZLoft ${VERSION}" \
               -srcfolder "${DMG_STAGE}" \
@@ -317,6 +399,7 @@ jobs:
           3. **彻底退出并重开 AI 桌面端**（Codex 需在 \`/hooks\` 信任 \`zloft-ssh-guard\`），在新建对话发送只读验收句验证 \`host_list\` 即可。
 
           > 详细下载校验脚本见 \`docs/ai-assistant-guide.md\`，安全安检 Hook 说明见 \`docs/ssh-guard-hooks.md\`。
+          > 如需干净卸载，请使用 Windows 安装目录自带的 \`uninstall.exe\`（或「设置 → 应用 → 卸载 ZLoft」）、macOS DMG 内的 \`Uninstall ZLoft.command\`，或在 ZLoft 应用内打开「卸载 ZLoft…」（自动清理 AI 客户端 MCP/Hook/技能，绝不删除本地笔记库）。
           EOF
           gh release create "${V}" dist-release/* \
             --verify-tag \

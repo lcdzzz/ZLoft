@@ -15,10 +15,18 @@ use tempfile::NamedTempFile;
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 use uuid::Uuid;
 
-const SERVER_KEY: &str = "zloft-ssh";
-const HOOK_KEY: &str = "zloft-ssh-guard";
+pub(crate) const SERVER_KEY: &str = "zloft-ssh";
+pub(crate) const HOOK_KEY: &str = "zloft-ssh-guard";
 const CODEX_HOOK_MATCHER: &str = r"(?i)^(?:mcp__(?:zloft|znote)[_-]ssh__.*|(?:mcp__.+__)?(?:Bash|shell|shell_command|exec_command|run_command|powershell|cmd|apply_patch|Read|Write|Edit|MultiEdit|read_file|read_text_file|read_multiple_files|write_file|edit_file|move_file|delete_file|view_image))$";
-const AGY_HOOK_MATCHER: &str = "call_mcp_tool|read_file|write_file|edit_file";
+const AGY_HOOK_MATCHER: &str = "call_mcp_tool|mcp_.*|read_file|write_file|edit_file";
+const AGY_LEGACY_HOOK_MATCHER: &str = "call_mcp_tool|read_file|write_file|edit_file";
+pub(crate) const OFFICIAL_LEGACY_AGY_PY_SHA256: &[&str] = &[
+    "8b264fc6ea805e1824714bd0f3027cc50b77bc75b5c5d048c00d2b7fb12c94cd",
+];
+const AGY_UNIX_PRE_FALLBACK_JSON: &str = r#"{"decision":"deny","reason":"ZLoft SSH 安检启动失败（Node 或安检脚本不可用），已拒绝执行，请检查 ZLoft 安装。"}"#;
+const AGY_UNIX_SESSION_FALLBACK_JSON: &str = r#"{"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"⛔ **zloft-ssh 远程安检启动失败**：Node 或安检脚本不可用，请检查 ZLoft 安装并重新配置 Hook。"}}}]}"#;
+const AGY_WIN_PRE_FALLBACK_JSON: &str = r#"{"decision":"deny","reason":"ZLoft SSH guard failed to start. Please check ZLoft installation."}"#;
+const AGY_WIN_SESSION_FALLBACK_JSON: &str = r#"{"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"ZLoft SSH guard failed to start. Please check ZLoft installation."}}}]}"#;
 const MAX_CONFIG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 512 * 1024;
 const EXPECTED_TOOLS: [&str; 6] = [
@@ -250,7 +258,7 @@ fn platform_name() -> &'static str {
     }
 }
 
-fn env_var_ci(name: &str) -> Option<String> {
+pub(crate) fn env_var_ci(name: &str) -> Option<String> {
     env::vars_os()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
         .and_then(|(_, v)| v.into_string().ok())
@@ -376,7 +384,8 @@ fn resolve_mcp_entry(resources: &Path) -> McpEntryInfo {
 struct BundledHookAssets {
     codex_guard_path: Option<PathBuf>,
     codex_blocked_reason: Option<String>,
-    agy_script_content: Option<String>,
+    agy_guard_path: Option<PathBuf>,
+    agy_blocked_reason: Option<String>,
 }
 
 fn resolve_hook_assets(resources: &Path, mcp_entry: &McpEntryInfo) -> BundledHookAssets {
@@ -393,57 +402,177 @@ fn resolve_hook_assets(resources: &Path, mcp_entry: &McpEntryInfo) -> BundledHoo
         if agy_guard.is_none() {
             agy_guard = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
-                .map(|p| p.join("mcp/zloft-ssh-guard/antigravity/zloft_ssh_guard.py"))
+                .map(|p| p.join("mcp/zloft-ssh-guard/antigravity.mjs"))
                 .filter(|p| p.is_file());
         }
     }
     let codex_guard_path = codex_guard.map(|p| crate::platform::canonicalize(&p).unwrap_or(p));
+    let codex_missing = codex_guard_path
+        .as_ref()
+        .map(|p| server_hub::missing_hook_files(p, &server_hub::CODEX_HOOK_REQUIRED_FILES))
+        .unwrap_or_default();
     let codex_blocked_reason = if mcp_entry.blocked {
         mcp_entry.warning.clone()
     } else if codex_guard_path.is_none() {
         Some("未找到安装包内置的 Codex 安检 Hook 组件（hooks/zloft-ssh-guard/guard.mjs），请重新下载最新版 ZLoft。".into())
+    } else if !codex_missing.is_empty() {
+        Some(format!(
+            "安装包内置的 Codex 安检 Hook 缺少共享模块（{}），请重新下载最新版 ZLoft。",
+            codex_missing.join(", ")
+        ))
     } else {
         None
     };
-    let agy_script_content = agy_guard
+
+    let agy_guard_path = agy_guard.map(|p| crate::platform::canonicalize(&p).unwrap_or(p));
+    let agy_missing = agy_guard_path
         .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| s.replace("\r\n", "\n"));
+        .map(|p| server_hub::missing_hook_files(p, &server_hub::AGY_HOOK_REQUIRED_FILES))
+        .unwrap_or_default();
+    let agy_blocked_reason = if mcp_entry.blocked {
+        mcp_entry.warning.clone()
+    } else if agy_guard_path.is_none() {
+        Some("未找到安装包内置的 Antigravity 安检 Hook 组件（hooks/zloft-ssh-guard/antigravity.mjs），请重新下载最新版 ZLoft。".into())
+    } else if !agy_missing.is_empty() {
+        Some(format!(
+            "安装包内置的 Antigravity 安检 Hook 缺少共享模块（{}），请重新下载最新版 ZLoft。",
+            agy_missing.join(", ")
+        ))
+    } else {
+        None
+    };
+
     BundledHookAssets {
         codex_guard_path,
         codex_blocked_reason,
-        agy_script_content,
+        agy_guard_path,
+        agy_blocked_reason,
     }
 }
 
-fn detect_python3() -> Option<String> {
-    let candidates: &[(&str, &[&str], &str)] = if cfg!(windows) {
-        &[
-            ("python", &["--version"], "python"),
-            ("python3", &["--version"], "python3"),
-            ("py", &["-3", "--version"], "py -3"),
-        ]
-    } else {
-        &[
-            ("python3", &["--version"], "python3"),
-            ("python", &["--version"], "python"),
-        ]
-    };
-    for (bin, args, label) in candidates {
-        let mut cmd = Command::new(bin);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
-        if let Ok(output) = cmd.args(*args).output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if output.status.success()
-                && (stdout.contains("Python 3.") || stderr.contains("Python 3."))
-            {
-                return Some((*label).to_owned());
+fn probe_antigravity_hook(node_path: &Path, guard_path: &Path) -> Result<()> {
+    let mut cmd = Command::new(node_path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    let mut child = cmd
+        .arg(guard_path)
+        .arg("--self-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Antigravity 安检核心自检启动失败：{e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Antigravity 安检核心自检超时（>2.5s），已拒绝写入。".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 Antigravity 安检自检进程失败：{e}"));
             }
         }
+    };
+
+    let stdout_bytes = rx
+        .recv_timeout(Duration::from_millis(300))
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "Antigravity 安检核心自检失败（退出码 {:?}），请检查 ZLoft 安装完整性。",
+            status.code()
+        ));
     }
-    None
+    let text = std::str::from_utf8(&stdout_bytes)
+        .map_err(|_| "Antigravity 安检核心自检输出非 UTF-8 内容。".to_owned())?
+        .trim();
+    let val: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("Antigravity 安检核心自检返回非法 JSON：{e}"))?;
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && val.get("protocol").and_then(|v| v.as_str()) == Some(HOOK_KEY)
+        && val.get("version").and_then(|v| v.as_u64()) == Some(1)
+    {
+        Ok(())
+    } else {
+        Err("Antigravity 安检核心自检协议响应不匹配，已拒绝写入。".into())
+    }
+}
+
+fn format_antigravity_hook_command_for_platform(
+    node_s: &str,
+    guard_s: &str,
+    session_start: bool,
+    windows: bool,
+) -> Result<String> {
+    if node_s.trim().is_empty()
+        || guard_s.trim().is_empty()
+        || node_s.contains('\r')
+        || node_s.contains('\n')
+        || node_s.contains('\0')
+        || guard_s.contains('\r')
+        || guard_s.contains('\n')
+        || guard_s.contains('\0')
+    {
+        return Err("Node 或 Hook 脚本路径包含非法控制字符。".into());
+    }
+    let suffix = if session_start { " --session-start" } else { "" };
+    if windows {
+        for p in [node_s, guard_s] {
+            if p.starts_with(r"\\?\")
+                || p.starts_with(r"\\.\")
+                || p.starts_with(r"\\")
+                || p.starts_with("//")
+            {
+                return Err("Windows 不支持 UNC 或扩展设备前缀路径作为 Antigravity Hook 命令，请将 ZLoft 与 Node 安装到常规本地磁盘路径。".into());
+            }
+            if p.contains('"') || p.contains('%') || p.contains('!') {
+                return Err("Windows Hook 路径不能包含双引号、% 或 ! 字符。".into());
+            }
+        }
+        let norm_node = node_s.replace('/', "\\");
+        let norm_guard = guard_s.replace('/', "\\");
+        let fallback = if session_start {
+            AGY_WIN_SESSION_FALLBACK_JSON
+        } else {
+            AGY_WIN_PRE_FALLBACK_JSON
+        };
+        Ok(format!(
+            "\"\"{norm_node}\" \"{norm_guard}\"{suffix} || echo {fallback}\""
+        ))
+    } else {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let fallback = if session_start {
+            AGY_UNIX_SESSION_FALLBACK_JSON
+        } else {
+            AGY_UNIX_PRE_FALLBACK_JSON
+        };
+        Ok(format!(
+            "out=$({} {}{} 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '%s\\n' '{}'",
+            q(node_s),
+            q(guard_s),
+            suffix,
+            fallback
+        ))
+    }
 }
 
 fn format_codex_hook_command(node_path: &Path, guard_path: &Path) -> Result<String> {
@@ -477,40 +606,21 @@ fn format_codex_hook_command(node_path: &Path, guard_path: &Path) -> Result<Stri
 }
 
 fn format_antigravity_hook_command(
-    python_cmd: &str,
-    script_path: &Path,
+    node_path: &Path,
+    guard_path: &Path,
     session_start: bool,
 ) -> Result<String> {
-    let script_s = script_path
+    let node_resolved =
+        crate::platform::canonicalize(node_path).unwrap_or_else(|_| node_path.to_path_buf());
+    let guard_resolved =
+        crate::platform::canonicalize(guard_path).unwrap_or_else(|_| guard_path.to_path_buf());
+    let node_s = node_resolved
+        .to_str()
+        .ok_or_else(|| "Node 路径包含非法 UTF-8 字符。".to_owned())?;
+    let guard_s = guard_resolved
         .to_str()
         .ok_or_else(|| "Antigravity Hook 脚本路径包含非法 UTF-8 字符。".to_owned())?;
-    if python_cmd.contains('\r')
-        || python_cmd.contains('\n')
-        || python_cmd.contains('\0')
-        || script_s.contains('\r')
-        || script_s.contains('\n')
-        || script_s.contains('\0')
-    {
-        return Err("Python 或脚本路径包含控制字符。".into());
-    }
-    let suffix = if session_start { " --session-start" } else { "" };
-    if cfg!(windows) {
-        if script_s.contains('"') {
-            return Err("Windows 脚本路径不能包含双引号。".into());
-        }
-        let norm = script_s.replace('/', "\\");
-        Ok(format!("{python_cmd} \"{norm}\"{suffix}"))
-    } else {
-        let safe_bare = script_s
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | ',' | '-'));
-        let quoted = if safe_bare {
-            script_s.to_owned()
-        } else {
-            format!("'{}'", script_s.replace('\'', r"'\''"))
-        };
-        Ok(format!("{python_cmd} {quoted}{suffix}"))
-    }
+    format_antigravity_hook_command_for_platform(node_s, guard_s, session_start, cfg!(windows))
 }
 
 fn build_codex_hook_groups(command: &str) -> (serde_json::Value, serde_json::Value) {
@@ -551,7 +661,7 @@ fn format_codex_hook_preview(command: &str) -> String {
     serde_json::to_string_pretty(&obj).unwrap_or_default() + "\n"
 }
 
-fn is_owned_codex_hook_handler(handler: &serde_json::Value) -> bool {
+pub(crate) fn is_owned_codex_hook_handler(handler: &serde_json::Value) -> bool {
     let Some(obj) = handler.as_object() else {
         return false;
     };
@@ -700,6 +810,316 @@ fn plan_codex_hook_merge(existing_bytes: Option<&[u8]>, expected_command: &str) 
     }
 }
 
+fn parse_posix_single_quoted_token(s: &str) -> Option<(String, &str)> {
+    let mut rest = s.strip_prefix('\'')?;
+    let mut out = String::new();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(r"'\''") {
+            out.push('\'');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            return Some((out, after));
+        } else {
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OfficialAgyFamily {
+    LegacyPy,
+    NodeUnix,
+    NodeWin,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedOfficialAgyCmd {
+    family: OfficialAgyFamily,
+    runtime: String,
+    script: String,
+}
+
+fn is_official_agy_node_script(script: &str) -> bool {
+    let norm = script.replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with("/resources/mcp-ssh-server/hooks/zloft-ssh-guard/antigravity.mjs")
+        || norm.ends_with("/mcp/zloft-ssh-guard/antigravity.mjs")
+}
+
+fn is_official_legacy_py_interpreter(bin: &str) -> bool {
+    let norm = bin.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm == "python" || norm == "python3" || norm == "py -3" {
+        return true;
+    }
+    let base = norm.rsplit('/').next().unwrap_or("");
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    if stem == "python" || stem == "python3" {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn is_official_legacy_py_script(script: &str) -> bool {
+    let norm = script.replace('\\', "/").to_ascii_lowercase();
+    norm == "~/.gemini/config/scripts/zloft_ssh_guard.py"
+        || norm.ends_with("/.gemini/config/scripts/zloft_ssh_guard.py")
+}
+
+fn parse_official_legacy_py_command(cmd: &str, is_session_start: bool) -> Option<ParsedOfficialAgyCmd> {
+    if cmd.contains('\r')
+        || cmd.contains('\n')
+        || cmd.contains('\0')
+        || cmd.contains(';')
+        || cmd.contains('&')
+        || cmd.contains('|')
+        || cmd.contains('`')
+        || cmd.contains('$')
+        || cmd.contains('>')
+        || cmd.contains('<')
+    {
+        return None;
+    }
+    let body = if is_session_start {
+        cmd.strip_suffix(" --session-start")?.trim_end()
+    } else {
+        if cmd.contains("--session-start") {
+            return None;
+        }
+        cmd
+    };
+
+    let (runtime, rest) = if let Some(after) = body.strip_prefix("py -3") {
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        ("py -3".to_owned(), after.trim_start())
+    } else if body.starts_with('"') {
+        let end = body[1..].find('"')?;
+        let after = &body[end + 2..];
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (body[1..end + 1].to_owned(), after.trim_start())
+    } else if body.starts_with('\'') {
+        let (tok, after) = parse_posix_single_quoted_token(body)?;
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (tok, after.trim_start())
+    } else {
+        let ws = body.find(char::is_whitespace)?;
+        (body[..ws].to_owned(), body[ws..].trim_start())
+    };
+
+    if !is_official_legacy_py_interpreter(&runtime) {
+        return None;
+    }
+
+    let script = if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+        let inner = &rest[1..rest.len() - 1];
+        if inner.contains('"') {
+            return None;
+        }
+        inner.to_owned()
+    } else if rest.starts_with('\'') {
+        let (val, tail) = parse_posix_single_quoted_token(rest)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        val
+    } else {
+        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        rest.to_owned()
+    };
+
+    if !is_official_legacy_py_script(&script) {
+        return None;
+    }
+    Some(ParsedOfficialAgyCmd {
+        family: OfficialAgyFamily::LegacyPy,
+        runtime,
+        script,
+    })
+}
+
+fn parse_official_node_unix_command(cmd: &str, is_session_start: bool) -> Option<ParsedOfficialAgyCmd> {
+    let rest = cmd.strip_prefix("out=$(")?;
+    let (node_tok, rest) = parse_posix_single_quoted_token(rest)?;
+    if node_tok.trim().is_empty() {
+        return None;
+    }
+    let rest = rest.strip_prefix(' ')?;
+    let (script_tok, rest) = parse_posix_single_quoted_token(rest)?;
+    if !is_official_agy_node_script(&script_tok) {
+        return None;
+    }
+    let expected_tail = if is_session_start {
+        format!(
+            " --session-start 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '%s\\n' '{AGY_UNIX_SESSION_FALLBACK_JSON}'"
+        )
+    } else {
+        format!(
+            " 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '%s\\n' '{AGY_UNIX_PRE_FALLBACK_JSON}'"
+        )
+    };
+    if rest != expected_tail {
+        return None;
+    }
+    Some(ParsedOfficialAgyCmd {
+        family: OfficialAgyFamily::NodeUnix,
+        runtime: node_tok,
+        script: script_tok,
+    })
+}
+
+fn parse_official_node_win_command(cmd: &str, is_session_start: bool) -> Option<ParsedOfficialAgyCmd> {
+    let inner = cmd.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+    if inner.contains('\r') || inner.contains('\n') || inner.contains('\0') {
+        return None;
+    }
+    let rest = inner.strip_prefix('"')?;
+    let node_end = rest.find('"')?;
+    let node_tok = &rest[..node_end];
+    if node_tok.trim().is_empty() {
+        return None;
+    }
+    let rest = rest[node_end + 1..].strip_prefix(" \"")?;
+    let script_end = rest.find('"')?;
+    let script_tok = &rest[..script_end];
+    if !is_official_agy_node_script(script_tok) {
+        return None;
+    }
+    let expected_tail = if is_session_start {
+        format!(" --session-start || echo {AGY_WIN_SESSION_FALLBACK_JSON}")
+    } else {
+        format!(" || echo {AGY_WIN_PRE_FALLBACK_JSON}")
+    };
+    if &rest[script_end + 1..] != expected_tail {
+        return None;
+    }
+    Some(ParsedOfficialAgyCmd {
+        family: OfficialAgyFamily::NodeWin,
+        runtime: node_tok.to_owned(),
+        script: script_tok.to_owned(),
+    })
+}
+
+fn parse_official_agy_command(command: &str, is_session_start: bool) -> Option<ParsedOfficialAgyCmd> {
+    let cmd = command.trim();
+    parse_official_node_unix_command(cmd, is_session_start)
+        .or_else(|| parse_official_node_win_command(cmd, is_session_start))
+        .or_else(|| parse_official_legacy_py_command(cmd, is_session_start))
+}
+
+#[cfg(test)]
+fn is_owned_antigravity_handler_command(command: &str, is_session_start: bool) -> bool {
+    parse_official_agy_command(command, is_session_start).is_some()
+}
+
+fn is_official_handler_object(val: &serde_json::Value) -> Option<&str> {
+    let h = val.as_object()?;
+    for k in h.keys() {
+        if k != "type" && k != "command" && k != "timeout" {
+            return None;
+        }
+    }
+    if h.get("type").and_then(|v| v.as_str()) != Some("command") {
+        return None;
+    }
+    if h.get("timeout").and_then(|v| v.as_u64()) != Some(5) {
+        return None;
+    }
+    h.get("command").and_then(|v| v.as_str())
+}
+
+pub(crate) fn is_owned_antigravity_hook_entry(entry: &serde_json::Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    for key in obj.keys() {
+        if key != "enabled" && key != "SessionStart" && key != "PreToolUse" {
+            return false;
+        }
+    }
+    if let Some(enabled) = obj.get("enabled") {
+        if !enabled.is_boolean() {
+            return false;
+        }
+    }
+    let Some(ss_arr) = obj.get("SessionStart").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let Some(pre_arr) = obj.get("PreToolUse").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if ss_arr.len() != 1 || pre_arr.len() != 1 {
+        return false;
+    }
+
+    let Some(ss_cmd) = is_official_handler_object(&ss_arr[0]) else {
+        return false;
+    };
+    let Some(ss_parsed) = parse_official_agy_command(ss_cmd, true) else {
+        return false;
+    };
+
+    let Some(pre_group) = pre_arr[0].as_object() else {
+        return false;
+    };
+    for k in pre_group.keys() {
+        if k != "matcher" && k != "hooks" {
+            return false;
+        }
+    }
+    let expected_matcher = match ss_parsed.family {
+        OfficialAgyFamily::LegacyPy => AGY_LEGACY_HOOK_MATCHER,
+        OfficialAgyFamily::NodeUnix | OfficialAgyFamily::NodeWin => AGY_HOOK_MATCHER,
+    };
+    if pre_group.get("matcher").and_then(|v| v.as_str()) != Some(expected_matcher) {
+        return false;
+    }
+    let Some(pre_hooks) = pre_group.get("hooks").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if pre_hooks.len() != 1 {
+        return false;
+    }
+    let Some(pre_cmd) = is_official_handler_object(&pre_hooks[0]) else {
+        return false;
+    };
+    let Some(pre_parsed) = parse_official_agy_command(pre_cmd, false) else {
+        return false;
+    };
+
+    ss_parsed == pre_parsed
+}
+
+pub(crate) fn value_references_legacy_agy_py(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.to_ascii_lowercase().contains("zloft_ssh_guard.py"),
+        serde_json::Value::Array(arr) => arr.iter().any(value_references_legacy_agy_py),
+        serde_json::Value::Object(map) => map.values().any(value_references_legacy_agy_py),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_official_legacy_agy_py_bytes(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let normalized = text.replace("\r\n", "\n");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    OFFICIAL_LEGACY_AGY_PY_SHA256.contains(&hex.as_str())
+}
+
 fn build_antigravity_hook_entry(session_cmd: &str, pre_cmd: &str) -> serde_json::Value {
     serde_json::json!({
         "SessionStart": [
@@ -735,28 +1155,15 @@ fn format_antigravity_hook_preview(session_cmd: &str, pre_cmd: &str) -> String {
 
 fn plan_antigravity_hook_merge(
     existing_hooks_bytes: Option<&[u8]>,
-    existing_script_bytes: Option<&[u8]>,
-    bundled_script: &str,
     session_cmd: &str,
     pre_cmd: &str,
 ) -> ConfigMergePlan {
-    let script_matches = existing_script_bytes.is_some_and(|b| {
-        std::str::from_utf8(b)
-            .ok()
-            .is_some_and(|s| normalize_lf(s) == normalize_lf(bundled_script))
-    });
-    let script_conflict = existing_script_bytes.is_some() && !script_matches;
+    let expected_entry = build_antigravity_hook_entry(session_cmd, pre_cmd);
 
     let Some(bytes) = existing_hooks_bytes else {
-        if script_conflict {
-            return ConfigMergePlan::Conflict {
-                detail: "检测到 ~/.gemini/config/scripts/zloft_ssh_guard.py 已存在自定义脚本，已保留原文件不覆盖。".into(),
-                diff_fields: vec!["zloft_ssh_guard.py".into()],
-            };
-        }
         return ConfigMergePlan::Write {
             new_bytes: format_antigravity_hook_preview(session_cmd, pre_cmd).into_bytes(),
-            detail: "将写入 ~/.gemini/config/scripts/zloft_ssh_guard.py 并新建 ~/.gemini/config/hooks.json 启用强安检 Hook。".into(),
+            detail: "尚未存在 ~/.gemini/config/hooks.json，将新建并写入共享 Node.js 核心强安检 Hook。".into(),
         };
     };
 
@@ -806,53 +1213,24 @@ fn plan_antigravity_hook_merge(
                 diff_fields: vec!["enabled".into()],
             };
         }
-        let has_session = entry_obj
-            .get("SessionStart")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|item| {
-                    item.get("command")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|c| c.contains("zloft_ssh_guard.py"))
-                })
-            });
-        let has_pre = entry_obj
-            .get("PreToolUse")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|group| {
-                    group.get("matcher").and_then(|m| m.as_str()) == Some(AGY_HOOK_MATCHER)
-                        && group.get("hooks").and_then(|h| h.as_array()).is_some_and(|hs| {
-                            hs.iter().any(|h| {
-                                h.get("command")
-                                    .and_then(|c| c.as_str())
-                                    .is_some_and(|c| c.contains("zloft_ssh_guard.py"))
-                            })
-                        })
-                })
-            });
-        if has_session && has_pre && script_matches {
+        if existing_entry == &expected_entry {
             return ConfigMergePlan::AlreadyMatched {
-                detail: "Antigravity 已安装同版 zloft-ssh-guard 强安检 Hook（新开会话顶部可见 🛡️ 安检徽章）。".into(),
+                detail: "Antigravity 已安装同版共享 Node.js 核心 zloft-ssh-guard 强安检 Hook（新开会话顶部可见 🛡️ 安检徽章）。".into(),
+            };
+        }
+        if value_references_legacy_agy_py(existing_entry) {
+            return ConfigMergePlan::Conflict {
+                detail: "检测到已安装的旧版 Python 安检 Hook（zloft_ssh_guard.py），已保留原配置与旧脚本不覆盖。如需升级至新版共享 Node.js 核心 Hook，请先备份 ~/.gemini/config/hooks.json 并手动移除其中的 zloft-ssh-guard 节点，再返回此处刷新并一键写入。".into(),
+                diff_fields: vec![HOOK_KEY.into(), "zloft_ssh_guard.py".into()],
             };
         }
         return ConfigMergePlan::Conflict {
-            detail: "检测到已安装的 zloft-ssh-guard Hook 或自定义安检脚本（zloft_ssh_guard.py），已保留原配置不覆盖。".into(),
+            detail: "检测到已安装的 zloft-ssh-guard Hook（指向其他路径如旧应用位置/源码目录或含自定义 handler），已保留原配置不覆盖。".into(),
             diff_fields: vec![HOOK_KEY.into()],
         };
     }
 
-    if script_conflict {
-        return ConfigMergePlan::Conflict {
-            detail: "检测到 ~/.gemini/config/scripts/zloft_ssh_guard.py 已存在自定义脚本，已保留原文件不覆盖。".into(),
-            diff_fields: vec!["zloft_ssh_guard.py".into()],
-        };
-    }
-
-    root_obj.insert(
-        HOOK_KEY.into(),
-        build_antigravity_hook_entry(session_cmd, pre_cmd),
-    );
+    root_obj.insert(HOOK_KEY.into(), expected_entry);
     let eol = detect_line_ending(text);
     let mut rendered = serde_json::to_string_pretty(&parsed).unwrap_or_default() + "\n";
     if eol == "\r\n" {
@@ -865,7 +1243,7 @@ fn plan_antigravity_hook_merge(
     out.push_str(&rendered);
     ConfigMergePlan::Write {
         new_bytes: out.into_bytes(),
-        detail: "将写入 ~/.gemini/config/scripts/zloft_ssh_guard.py 并在保留其他 Hook 的前提下安全合入 ~/.gemini/config/hooks.json。".into(),
+        detail: "将在保留其他 Hook 的前提下，向 ~/.gemini/config/hooks.json 安全合入共享 Node.js 核心强安检 Hook。".into(),
     }
 }
 
@@ -1087,7 +1465,7 @@ fn format_json_entry_snippet(planned: &PlannedMcp) -> String {
     serde_json::to_string_pretty(&serde_json::Value::Object(servers)).unwrap_or_default()
 }
 
-fn detect_bom_and_text(bytes: &[u8]) -> std::result::Result<(bool, &str), String> {
+pub(crate) fn detect_bom_and_text(bytes: &[u8]) -> std::result::Result<(bool, &str), String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Err("检测到 UTF-16 编码配置文件，请先转为 UTF-8 后再配置。".into());
     }
@@ -1101,7 +1479,7 @@ fn detect_bom_and_text(bytes: &[u8]) -> std::result::Result<(bool, &str), String
     Ok((has_bom, text))
 }
 
-fn detect_line_ending(text: &str) -> &'static str {
+pub(crate) fn detect_line_ending(text: &str) -> &'static str {
     if text.contains("\r\n") {
         "\r\n"
     } else {
@@ -1314,7 +1692,7 @@ fn plan_codex_toml_merge(existing_bytes: Option<&[u8]>, planned: &PlannedMcp) ->
 }
 
 // Strict JSON parser that rejects duplicate object keys at every nesting level.
-struct StrictJsonGuard;
+pub(crate) struct StrictJsonGuard;
 
 impl<'de> Deserialize<'de> for StrictJsonGuard {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -1662,7 +2040,7 @@ fn plan_json_mcp_merge(existing_bytes: Option<&[u8]>, planned: &PlannedMcp) -> C
     }
 }
 
-fn check_no_symlink_components(anchor: &Path, target: &Path, expect_dir: bool) -> Result<()> {
+pub(crate) fn check_no_symlink_components(anchor: &Path, target: &Path, expect_dir: bool) -> Result<()> {
     let rel = target
         .strip_prefix(anchor)
         .map_err(|_| format!("目标路径越界：{}", target.display()))?;
@@ -1699,7 +2077,7 @@ fn check_no_symlink_components(anchor: &Path, target: &Path, expect_dir: bool) -
     Ok(())
 }
 
-fn read_bounded_file(anchor: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded_file(anchor: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     check_no_symlink_components(anchor, path, false)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1830,7 +2208,7 @@ fn write_file_safely(
     Ok(backup)
 }
 
-fn codex_home_dir(home: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn codex_home_dir(home: &Path) -> (PathBuf, PathBuf) {
     if let Some(raw) = env_var_ci("CODEX_HOME") {
         let p = PathBuf::from(&raw);
         if p.is_absolute() {
@@ -2144,7 +2522,6 @@ fn inspect_single_client(
     planned_err: Option<&str>,
     bundled_skill: Option<&str>,
     hook_assets: &BundledHookAssets,
-    python3_cmd: Option<&str>,
     workbuddy_override: Option<WorkbuddyTarget>,
 ) -> ClientSetupStatus {
     let (codex_anchor, codex_root) = codex_home_dir(home);
@@ -2244,7 +2621,6 @@ fn inspect_single_client(
         hook_target_path_buf,
         hook_script_path_buf,
         existing_hook_bytes,
-        existing_hook_script_bytes,
         hook_state,
         hook_state_detail,
         can_auto_write_hook,
@@ -2290,73 +2666,65 @@ fn inspect_single_client(
                     }
                 }
             };
-            (true, Some(hooks_file), script_path, existing_raw, None, state, detail, writable, preview)
+            (true, Some(hooks_file), script_path, existing_raw, state, detail, writable, preview)
         }
         AgentClient::Antigravity => {
             let gemini_cfg = home.join(".gemini").join("config");
             let hooks_file = gemini_cfg.join("hooks.json");
-            let script_file = gemini_cfg.join("scripts").join("zloft_ssh_guard.py");
             let existing_hooks = read_bounded_file(home, &hooks_file, MAX_CONFIG_BYTES);
-            let existing_script = read_bounded_file(home, &script_file, MAX_SKILL_BYTES);
             let existing_hooks_raw = existing_hooks.as_ref().ok().and_then(|o| o.clone());
-            let existing_script_raw = existing_script.as_ref().ok().and_then(|o| o.clone());
-            let (state, detail, writable, preview) = if hook_assets.agy_script_content.is_none() {
-                (
-                    "blocked".to_owned(),
-                    "未找到安装包内置的 Antigravity 安检脚本（hooks/antigravity/zloft_ssh_guard.py），请重新下载最新版 ZLoft。".to_owned(),
-                    false,
-                    String::new(),
-                )
-            } else if let Some(py_cmd) = python3_cmd {
-                let bundled_py = hook_assets.agy_script_content.as_deref().unwrap();
-                match (
-                    format_antigravity_hook_command(py_cmd, &script_file, true),
-                    format_antigravity_hook_command(py_cmd, &script_file, false),
-                ) {
-                    (Ok(session_cmd), Ok(pre_cmd)) => {
-                        let preview = format_antigravity_hook_preview(&session_cmd, &pre_cmd);
-                        match (&existing_hooks, &existing_script) {
-                            (Err(e), _) | (_, Err(e)) => ("invalid_file".to_owned(), e.clone(), false, preview),
-                            (Ok(h_opt), Ok(s_opt)) => match plan_antigravity_hook_merge(
-                                h_opt.as_deref(),
-                                s_opt.as_deref(),
-                                bundled_py,
-                                &session_cmd,
-                                &pre_cmd,
-                            ) {
-                                ConfigMergePlan::AlreadyMatched { detail } => {
-                                    ("configured_match".to_owned(), detail, false, preview)
-                                }
-                                ConfigMergePlan::Write { detail, .. } => {
-                                    ("missing".to_owned(), detail, true, preview)
-                                }
-                                ConfigMergePlan::Conflict { detail, .. } => {
-                                    ("configured_conflict".to_owned(), detail, false, preview)
-                                }
-                                ConfigMergePlan::InvalidFile { detail } => {
-                                    ("invalid_file".to_owned(), detail, false, preview)
-                                }
-                                ConfigMergePlan::Blocked { detail } => {
-                                    ("blocked".to_owned(), detail, false, preview)
-                                }
-                            },
-                        }
-                    }
-                    (Err(e), _) | (_, Err(e)) => ("blocked".to_owned(), e, false, String::new()),
-                }
+            let (state, detail, writable, preview, script_path) = if let Some(reason) =
+                hook_assets.agy_blocked_reason.as_deref()
+            {
+                ("blocked".to_owned(), reason.to_owned(), false, String::new(), None)
+            } else if !node.found || !node.meets_baseline {
+                ("blocked".to_owned(), node.message.clone(), false, String::new(), None)
             } else {
-                (
-                    "blocked".to_owned(),
-                    "未检测到 Python 3 运行时。Antigravity 版强安检 Hook 依赖 Python 3 标准库（零第三方依赖），安装 Python 3 后点击刷新即可一键写入。".to_owned(),
-                    false,
-                    String::new(),
-                )
+                let guard_path = hook_assets.agy_guard_path.as_ref().unwrap();
+                let node_path = Path::new(node.path.as_deref().unwrap());
+                match probe_antigravity_hook(node_path, guard_path) {
+                    Err(e) => ("blocked".to_owned(), e, false, String::new(), Some(guard_path.clone())),
+                    Ok(()) => match (
+                        format_antigravity_hook_command(node_path, guard_path, true),
+                        format_antigravity_hook_command(node_path, guard_path, false),
+                    ) {
+                        (Ok(session_cmd), Ok(pre_cmd)) => {
+                            let preview = format_antigravity_hook_preview(&session_cmd, &pre_cmd);
+                            match &existing_hooks {
+                                Err(e) => ("invalid_file".to_owned(), e.clone(), false, preview, Some(guard_path.clone())),
+                                Ok(h_opt) => match plan_antigravity_hook_merge(
+                                    h_opt.as_deref(),
+                                    &session_cmd,
+                                    &pre_cmd,
+                                ) {
+                                    ConfigMergePlan::AlreadyMatched { detail } => {
+                                        ("configured_match".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                    }
+                                    ConfigMergePlan::Write { detail, .. } => {
+                                        ("missing".to_owned(), detail, true, preview, Some(guard_path.clone()))
+                                    }
+                                    ConfigMergePlan::Conflict { detail, .. } => {
+                                        ("configured_conflict".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                    }
+                                    ConfigMergePlan::InvalidFile { detail } => {
+                                        ("invalid_file".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                    }
+                                    ConfigMergePlan::Blocked { detail } => {
+                                        ("blocked".to_owned(), detail, false, preview, Some(guard_path.clone()))
+                                    }
+                                },
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            ("blocked".to_owned(), e, false, String::new(), Some(guard_path.clone()))
+                        }
+                    },
+                }
             };
-            (true, Some(hooks_file), Some(script_file), existing_hooks_raw, existing_script_raw, state, detail, writable, preview)
+            (true, Some(hooks_file), script_path, existing_hooks_raw, state, detail, writable, preview)
         }
         AgentClient::Workbuddy => (
             false,
-            None,
             None,
             None,
             None,
@@ -2379,11 +2747,6 @@ fn inspect_single_client(
     ];
     if let Some(ref hp) = hook_target_path_buf {
         fp_entries.push((hp.as_path(), existing_hook_bytes.as_deref()));
-    }
-    if client == AgentClient::Antigravity {
-        if let Some(ref sp) = hook_script_path_buf {
-            fp_entries.push((sp.as_path(), existing_hook_script_bytes.as_deref()));
-        }
     }
     let fingerprint = compute_snapshot_fingerprint(&fp_entries);
 
@@ -2507,7 +2870,6 @@ pub fn inspect_agent_setup(
     let mcp_entry = resolve_mcp_entry(resources);
     let skill_asset = resolve_skill_asset(resources);
     let hook_assets = resolve_hook_assets(resources, &mcp_entry);
-    let python3_cmd = detect_python3();
     let server_hub = inspect_server_hub_readonly(&home);
 
     let planned_res = build_planned_mcp(&node, &mcp_entry, &server_hub);
@@ -2529,7 +2891,6 @@ pub fn inspect_agent_setup(
             planned_err,
             skill_asset.content.as_deref(),
             &hook_assets,
-            python3_cmd.as_deref(),
             if client == AgentClient::Workbuddy {
                 workbuddy_target
             } else {
@@ -2905,7 +3266,6 @@ pub fn apply_agent_setup(
         hooks_anchor: PathBuf,
         hooks_new_bytes: Vec<u8>,
         hooks_existing: Option<Vec<u8>>,
-        agy_script: Option<(PathBuf, Vec<u8>, Option<Vec<u8>>)>,
     }
 
     let hook_write_plan: Option<HookWritePlan> = if input.install_hook {
@@ -2922,6 +3282,9 @@ pub fn apply_agent_setup(
                 .ok_or("未能确定目标 hooks.json 路径。")?;
             match input.client {
                 AgentClient::Codex => {
+                    if let Some(reason) = hook_assets.codex_blocked_reason {
+                        return Err(reason);
+                    }
                     let guard_path = hook_assets
                         .codex_guard_path
                         .ok_or("缺少内置 Codex 安检 Hook 组件。")?;
@@ -2939,7 +3302,6 @@ pub fn apply_agent_setup(
                             hooks_anchor: codex_anchor.clone(),
                             hooks_new_bytes: new_bytes,
                             hooks_existing: existing,
-                            agy_script: None,
                         }),
                         ConfigMergePlan::AlreadyMatched { .. } => None,
                         ConfigMergePlan::Conflict { detail, .. }
@@ -2948,45 +3310,35 @@ pub fn apply_agent_setup(
                     }
                 }
                 AgentClient::Antigravity => {
-                    let py_cmd = detect_python3().ok_or("未检测到 Python 3 运行时。")?;
-                    let bundled_py = hook_assets
-                        .agy_script_content
-                        .ok_or("缺少内置 Antigravity 安检脚本。")?;
-                    let script_path = home
-                        .join(".gemini")
-                        .join("config")
-                        .join("scripts")
-                        .join("zloft_ssh_guard.py");
-                    check_no_symlink_components(&home, &script_path, false)?;
+                    if let Some(reason) = hook_assets.agy_blocked_reason {
+                        return Err(reason);
+                    }
+                    let guard_path = hook_assets
+                        .agy_guard_path
+                        .ok_or("缺少内置 Antigravity 安检 Hook 组件。")?;
+                    let node_path = inspection
+                        .node
+                        .path
+                        .as_deref()
+                        .ok_or("未检测到可用的 Node.js 22.15+。")?;
+                    probe_antigravity_hook(Path::new(node_path), &guard_path)?;
                     let existing_hooks =
                         read_bounded_file(&home, &target_hooks_path, MAX_CONFIG_BYTES)?;
-                    let existing_script =
-                        read_bounded_file(&home, &script_path, MAX_SKILL_BYTES)?;
-                    let session_cmd = format_antigravity_hook_command(&py_cmd, &script_path, true)?;
-                    let pre_cmd = format_antigravity_hook_command(&py_cmd, &script_path, false)?;
+                    let session_cmd =
+                        format_antigravity_hook_command(Path::new(node_path), &guard_path, true)?;
+                    let pre_cmd =
+                        format_antigravity_hook_command(Path::new(node_path), &guard_path, false)?;
                     match plan_antigravity_hook_merge(
                         existing_hooks.as_deref(),
-                        existing_script.as_deref(),
-                        &bundled_py,
                         &session_cmd,
                         &pre_cmd,
                     ) {
-                        ConfigMergePlan::Write { new_bytes, .. } => {
-                            let need_script = existing_script.as_deref().is_none_or(|b| {
-                                std::str::from_utf8(b).ok().is_none_or(|s| {
-                                    normalize_lf(s) != normalize_lf(&bundled_py)
-                                })
-                            });
-                            Some(HookWritePlan {
-                                hooks_path: target_hooks_path,
-                                hooks_anchor: home.clone(),
-                                hooks_new_bytes: new_bytes,
-                                hooks_existing: existing_hooks,
-                                agy_script: need_script.then(|| {
-                                    (script_path, bundled_py.into_bytes(), existing_script)
-                                }),
-                            })
-                        }
+                        ConfigMergePlan::Write { new_bytes, .. } => Some(HookWritePlan {
+                            hooks_path: target_hooks_path,
+                            hooks_anchor: home.clone(),
+                            hooks_new_bytes: new_bytes,
+                            hooks_existing: existing_hooks,
+                        }),
                         ConfigMergePlan::AlreadyMatched { .. } => None,
                         ConfigMergePlan::Conflict { detail, .. }
                         | ConfigMergePlan::InvalidFile { detail }
@@ -3139,68 +3491,44 @@ pub fn apply_agent_setup(
             message: client_status.hook_state_detail.clone(),
         }
     } else if let Some(plan) = hook_write_plan {
-        let mut script_err: Option<String> = None;
-        if let Some((script_path, script_bytes, existing_script)) = plan.agy_script {
-            match write_file_safely(
-                &home,
-                &script_path,
-                &script_bytes,
-                existing_script.as_deref(),
-                false,
-            ) {
-                Ok(_) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
+        match write_file_safely(
+            &plan.hooks_anchor,
+            &plan.hooks_path,
+            &plan.hooks_new_bytes,
+            plan.hooks_existing.as_deref(),
+            true,
+        ) {
+            Ok(bak) => {
+                let verify_ok = read_bounded_file(&plan.hooks_anchor, &plan.hooks_path, MAX_CONFIG_BYTES)
+                    .ok()
+                    .flatten()
+                    .and_then(|disk_bytes| {
+                        let (_, t) = detect_bom_and_text(&disk_bytes).ok()?;
+                        serde_json::from_str::<StrictJsonGuard>(t).ok()
+                    })
+                    .is_some();
+                if !verify_ok {
+                    ApplyItemResult {
+                        status: "error".into(),
+                        path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                        backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
+                        message: "hooks.json 落盘复核失败，请立即对照备份检查。".into(),
+                    }
+                } else {
+                    ApplyItemResult {
+                        status: "written".into(),
+                        path: Some(plan.hooks_path.to_string_lossy().into_owned()),
+                        backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
+                        message: "强安检 Hook（zloft-ssh-guard）已安全写入。".into(),
                     }
                 }
-                Err(e) => script_err = Some(format!("写入安检脚本失败（尚未修改 hooks.json）：{e}")),
             }
-        }
-        if let Some(err) = script_err {
-            ApplyItemResult {
+            Err(err) => ApplyItemResult {
                 status: "error".into(),
                 path: Some(plan.hooks_path.to_string_lossy().into_owned()),
                 backup_path: None,
-                message: err,
-            }
-        } else {
-            match write_file_safely(
-                &plan.hooks_anchor,
-                &plan.hooks_path,
-                &plan.hooks_new_bytes,
-                plan.hooks_existing.as_deref(),
-                true,
-            ) {
-                Ok(bak) => {
-                    let verify_ok = detect_bom_and_text(&plan.hooks_new_bytes)
-                        .ok()
-                        .and_then(|(_, t)| serde_json::from_str::<StrictJsonGuard>(t).ok())
-                        .is_some();
-                    if !verify_ok {
-                        ApplyItemResult {
-                            status: "error".into(),
-                            path: Some(plan.hooks_path.to_string_lossy().into_owned()),
-                            backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
-                            message: "hooks.json 写入后语法复核异常，请立即对照备份检查。".into(),
-                        }
-                    } else {
-                        ApplyItemResult {
-                            status: "written".into(),
-                            path: Some(plan.hooks_path.to_string_lossy().into_owned()),
-                            backup_path: bak.map(|p| p.to_string_lossy().into_owned()),
-                            message: "强安检 Hook（zloft-ssh-guard）已安全写入。".into(),
-                        }
-                    }
-                }
-                Err(err) => ApplyItemResult {
-                    status: "error".into(),
-                    path: Some(plan.hooks_path.to_string_lossy().into_owned()),
-                    backup_path: None,
-                    message: format!("写入 hooks.json 失败：{err}"),
-                },
-            }
+                message: format!("写入 hooks.json 失败：{err}"),
+            },
         }
     } else {
         ApplyItemResult {
@@ -3238,7 +3566,7 @@ pub fn apply_agent_setup(
             ];
             if hook_active_or_written {
                 steps.push(
-                    "新开会话后，确认顶部出现「🛡️ zloft-ssh 远程安检已开启」徽章，代表强安检 Hook 已生效。".into(),
+                    "新开会话后，确认顶部出现「🛡️ zloft-ssh 远程安检已开启」（或硬拦截模式）徽章；若出现「⛔ 启动失败」告警请检查 ZLoft.app 与 Node.js 路径。".into(),
                 );
             }
             steps.push(
@@ -3570,55 +3898,135 @@ mod tests {
             ConfigMergePlan::Conflict { .. }
         ));
 
-        // Antigravity: merge preserves host-connector-guard
-        let bundled_py = "#!/usr/bin/env python3\nprint('ok')\n";
-        let s_cmd = "python3 /Users/demo/.gemini/config/scripts/zloft_ssh_guard.py --session-start";
-        let p_cmd = "python3 /Users/demo/.gemini/config/scripts/zloft_ssh_guard.py";
+        // Antigravity: merge preserves host-connector-guard, uses shared Node core
+        let s_cmd = format_antigravity_hook_command_for_platform(
+            "/usr/local/bin/node",
+            "/Applications/ZLoft.app/Contents/Resources/resources/mcp-ssh-server/hooks/zloft-ssh-guard/antigravity.mjs",
+            true,
+            false,
+        )
+        .unwrap();
+        let p_cmd = format_antigravity_hook_command_for_platform(
+            "/usr/local/bin/node",
+            "/Applications/ZLoft.app/Contents/Resources/resources/mcp-ssh-server/hooks/zloft-ssh-guard/antigravity.mjs",
+            false,
+            false,
+        )
+        .unwrap();
         let existing_agy = r#"{
   "host-connector-guard": { "enabled": false }
 }
 "#;
         let ConfigMergePlan::Write { new_bytes: merged_agy, .. } = plan_antigravity_hook_merge(
             Some(existing_agy.as_bytes()),
-            None,
-            bundled_py,
-            s_cmd,
-            p_cmd,
+            &s_cmd,
+            &p_cmd,
         ) else {
             panic!("expected antigravity hook merge");
         };
         let agy_text = std::str::from_utf8(&merged_agy).unwrap();
         assert!(agy_text.contains("host-connector-guard"));
         assert!(agy_text.contains("zloft-ssh-guard"));
+        assert!(agy_text.contains(AGY_HOOK_MATCHER));
 
-        // Antigravity: tilde command + matching script -> AlreadyMatched
-        let tilde_agy = r#"{
+        // Exact match -> AlreadyMatched
+        assert!(matches!(
+            plan_antigravity_hook_merge(Some(&merged_agy), &s_cmd, &p_cmd),
+            ConfigMergePlan::AlreadyMatched { .. }
+        ));
+
+        // Legacy Python hook -> conservative Conflict (never silently overwrite)
+        let legacy_py_agy = r#"{
   "zloft-ssh-guard": {
     "SessionStart": [{ "type": "command", "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py --session-start", "timeout": 5 }],
     "PreToolUse": [{ "matcher": "call_mcp_tool|read_file|write_file|edit_file", "hooks": [{ "type": "command", "command": "python3 ~/.gemini/config/scripts/zloft_ssh_guard.py", "timeout": 5 }] }]
   }
 }"#;
-        assert!(matches!(
-            plan_antigravity_hook_merge(
-                Some(tilde_agy.as_bytes()),
-                Some(bundled_py.as_bytes()),
-                bundled_py,
-                s_cmd,
-                p_cmd
-            ),
-            ConfigMergePlan::AlreadyMatched { .. }
-        ));
+        match plan_antigravity_hook_merge(Some(legacy_py_agy.as_bytes()), &s_cmd, &p_cmd) {
+            ConfigMergePlan::Conflict { detail, .. } => {
+                assert!(detail.contains("zloft_ssh_guard.py"));
+            }
+            other => panic!("expected Conflict for legacy python hook, got {other:?}"),
+        }
 
-        // Antigravity: disabled hook or customized script -> Conflict
+        // Disabled hook, null entry, extra handler, or different Node path -> Conflict
+        let disabled_agy = r#"{"zloft-ssh-guard": {"enabled": false}}"#;
         assert!(matches!(
-            plan_antigravity_hook_merge(
-                Some(tilde_agy.as_bytes()),
-                Some(b"# custom script\n"),
-                bundled_py,
-                s_cmd,
-                p_cmd
-            ),
+            plan_antigravity_hook_merge(Some(disabled_agy.as_bytes()), &s_cmd, &p_cmd),
             ConfigMergePlan::Conflict { .. }
         ));
+        let null_agy = r#"{"zloft-ssh-guard": null}"#;
+        assert!(matches!(
+            plan_antigravity_hook_merge(Some(null_agy.as_bytes()), &s_cmd, &p_cmd),
+            ConfigMergePlan::Conflict { .. }
+        ));
+        let custom_node_cmd = s_cmd.replace("/usr/local/bin/node", "/opt/custom/node");
+        let custom_agy = format_antigravity_hook_preview(&custom_node_cmd, &p_cmd);
+        assert!(matches!(
+            plan_antigravity_hook_merge(Some(custom_agy.as_bytes()), &s_cmd, &p_cmd),
+            ConfigMergePlan::Conflict { .. }
+        ));
+
+        // Ownership checks: official new Node & legacy Python vs mixed custom
+        let merged_val: serde_json::Value = serde_json::from_str(agy_text).unwrap();
+        assert!(is_owned_antigravity_hook_entry(&merged_val[HOOK_KEY]));
+        let legacy_val: serde_json::Value = serde_json::from_str(legacy_py_agy).unwrap();
+        assert!(is_owned_antigravity_hook_entry(&legacy_val[HOOK_KEY]));
+        let mixed_agy: serde_json::Value = serde_json::json!({
+            "SessionStart": [
+                { "type": "command", "command": &s_cmd, "timeout": 5 },
+                { "type": "command", "command": "echo custom", "timeout": 5 }
+            ]
+        });
+        assert!(!is_owned_antigravity_hook_entry(&mixed_agy));
+
+        // Windows command formatting & extended-path/metachar rejection
+        let win_pre = format_antigravity_hook_command_for_platform(
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Users\Demo User\ZLoft\resources\mcp-ssh-server\hooks\zloft-ssh-guard\antigravity.mjs",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(win_pre.starts_with(r#"""C:\Program Files\nodejs\node.exe" "C:\Users\Demo User\ZLoft\resources\mcp-ssh-server\hooks\zloft-ssh-guard\antigravity.mjs" || echo {"#));
+        assert!(win_pre.ends_with(r#"}""#));
+        assert!(is_owned_antigravity_handler_command(&win_pre, false));
+        // Custom user script with same basename or altered fallback / matcher must NOT be treated as owned
+        assert!(!is_owned_antigravity_handler_command(
+            "python3 /work/team/zloft_ssh_guard.py --session-start",
+            true
+        ));
+        assert!(!is_owned_antigravity_handler_command(
+            &win_pre.replace("ZLoft SSH guard failed to start", "custom fallback"),
+            false
+        ));
+        assert!(format_antigravity_hook_command_for_platform(
+            r"\\?\C:\Program Files\nodejs\node.exe",
+            r"C:\ZLoft\antigravity.mjs",
+            false,
+            true,
+        )
+        .is_err());
+        assert!(format_antigravity_hook_command_for_platform(
+            r"C:\node%1\node.exe",
+            r"C:\ZLoft\antigravity.mjs",
+            false,
+            true,
+        )
+        .is_err());
+
+        // Real --self-test probe against repo antigravity.mjs (if node is available)
+        let repo_agy = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("mcp/zloft-ssh-guard/antigravity.mjs");
+        if repo_agy.is_file() {
+            let node_info = inspect_node(None);
+            if node_info.found && node_info.meets_baseline {
+                let np = PathBuf::from(node_info.path.unwrap());
+                assert!(probe_antigravity_hook(&np, &repo_agy).is_ok());
+                assert!(probe_antigravity_hook(&np, Path::new("/nonexistent/antigravity.mjs")).is_err());
+            }
+        }
     }
 }

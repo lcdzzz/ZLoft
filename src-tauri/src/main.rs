@@ -8,6 +8,7 @@ mod platform;
 mod server_hub;
 mod ssh_askpass;
 mod text_file;
+mod uninstaller;
 mod vault;
 
 use agent_setup::{
@@ -21,8 +22,11 @@ use server_hub::{
     ServerSummary, ServerUpsertInput,
 };
 use std::{fs, path::PathBuf, sync::Mutex};
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use uninstaller::{UninstallOptions, UninstallPlan, UninstallReport};
 
 struct LibraryState {
     preference: PathBuf,
@@ -708,6 +712,99 @@ async fn save_bundled_skill_zip(app: tauri::AppHandle) -> Result<Option<String>>
     Ok(Some(dest_path.to_string_lossy().into_owned()))
 }
 
+#[tauri::command]
+fn inspect_uninstall_plan(
+    app: tauri::AppHandle,
+    options: Option<UninstallOptions>,
+) -> Result<UninstallPlan> {
+    let config = app.path().app_config_dir().ok();
+    let env = uninstaller::default_env(config)?;
+    let opts = options.unwrap_or_default();
+    Ok(uninstaller::inspect_with_env(&env, &opts))
+}
+
+#[tauri::command]
+async fn execute_uninstall(
+    app: tauri::AppHandle,
+    options: UninstallOptions,
+) -> Result<UninstallReport> {
+    let config = app.path().app_config_dir().ok();
+    let env = uninstaller::default_env(config)?;
+
+    #[cfg(windows)]
+    if options.remove_app_bundle {
+        if let Some(ref nsis) = env.nsis_uninstaller_path {
+            let purge = options.purge_server_hub;
+            uninstaller::launch_windows_nsis_uninstaller(nsis, purge, false)?;
+            let plan = uninstaller::inspect_with_env(&env, &options);
+            let exit_app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                exit_app.exit(0);
+            });
+            return Ok(UninstallReport {
+                ok: true,
+                dry_run: false,
+                launched_external_uninstaller: true,
+                scheduled_app_removal: false,
+                removed: Vec::new(),
+                preserved: Vec::new(),
+                errors: Vec::new(),
+                preserved_knowledge_bases: plan.preserved_knowledge_bases,
+                restart_clients: Vec::new(),
+                next_steps: vec![
+                    "已启动 Windows 卸载程序（uninstall.exe），ZLoft 将立即退出，请在系统卸载窗口中确认完成清理。".into(),
+                ],
+            });
+        }
+    }
+
+    let env_for_run = env.clone();
+    let opts_for_run = options.clone();
+    let mut report = tauri::async_runtime::spawn_blocking(move || {
+        uninstaller::execute_with_env(&env_for_run, &opts_for_run, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    if options.remove_app_bundle && report.ok {
+        if let Some(ref bundle) = env.app_bundle_path {
+            match uninstaller::schedule_macos_app_removal(bundle) {
+                Ok(()) => {
+                    report.scheduled_app_removal = true;
+                    report.removed.push(uninstaller::UninstallStepResult {
+                        id: "macos-app-bundle".into(),
+                        category: "app_bundle".into(),
+                        label: "ZLoft 应用程序包".into(),
+                        path: bundle.to_string_lossy().into_owned(),
+                        status: "scheduled".into(),
+                        message: "已安排在 ZLoft 退出后自动移入废纸篓。".into(),
+                    });
+                    let exit_app = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                        exit_app.exit(0);
+                    });
+                }
+                Err(e) => {
+                    report.ok = false;
+                    report.errors.push(uninstaller::UninstallStepResult {
+                        id: "macos-app-bundle".into(),
+                        category: "app_bundle".into(),
+                        label: "ZLoft 应用程序包".into(),
+                        path: bundle.to_string_lossy().into_owned(),
+                        status: "error".into(),
+                        message: e,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(target_os = "macos")]
 fn disable_macos_autocorrect() {
     use objc2_foundation::{NSString, NSUserDefaults};
@@ -769,6 +866,10 @@ fn main() {
         }
         return;
     }
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(uninstaller::run_cli(&rest));
+    }
     // Headless diagnostics run before any WebView, preferences or application setup.
     if first_arg.as_deref() == Some(std::ffi::OsStr::new("--resource-probe")) {
         let exe = std::env::current_exe().unwrap();
@@ -813,14 +914,24 @@ fn main() {
                 if count > 0 {
                     application.remove_at(count - 1)?;
                 }
+                let uninstall_item = MenuItem::with_id(
+                    app,
+                    "zloft-uninstall",
+                    "卸载 ZLoft…",
+                    true,
+                    None::<&str>,
+                )?;
                 let quit =
                     MenuItem::with_id(app, "zloft-quit", "退出 ZLoft", true, Some("CmdOrCtrl+Q"))?;
+                application.append(&uninstall_item)?;
                 application.append(&quit)?;
             }
             Ok(menu)
         })
         .on_menu_event(|app, event| {
-            if event.id() == "zloft-quit" {
+            if event.id() == "zloft-uninstall" {
+                let _ = app.emit("open-uninstall-dialog", ());
+            } else if event.id() == "zloft-quit" {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.close();
                 } else {
@@ -902,6 +1013,8 @@ fn main() {
             open_server_hub_dir,
             reveal_bundled_skill_zip,
             save_bundled_skill_zip,
+            inspect_uninstall_plan,
+            execute_uninstall,
         ])
         .run(tauri::generate_context!())
         .expect("could not run ZLoft");

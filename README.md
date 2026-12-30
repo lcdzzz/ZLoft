@@ -15,6 +15,7 @@ ZLoft 将**纯本地文件夹知识库**与**独立服务器资产中心 / 加�
 | --- | --- |
 | **下载桌面安装包**（macOS / Windows x64） | [最新正式版 Releases](https://github.com/lcdzzz/ZLoft/releases/latest) |
 | **AI 助手下载校验 & 3 步接入指南** | [docs/ai-assistant-guide.md](docs/ai-assistant-guide.md) |
+| **干净卸载 ZLoft（含清理 AI 接入）** | [docs/ai-assistant-guide.md#三干净卸载-zloft含-ai-助手执行指引](docs/ai-assistant-guide.md#三干净卸载-zloft含-ai-助手执行指引) |
 | **启用 SSH 强安检 Hook（强烈推荐）** | [docs/ssh-guard-hooks.md](docs/ssh-guard-hooks.md) |
 | **查看 Codex / Antigravity Hook 源码与 CLI 安装器** | [Codex 版](mcp/zloft-ssh-guard/README.md) · [Antigravity 版](mcp/zloft-ssh-guard/antigravity/README.md) |
 | **查看 SSH MCP Server 协议与手动配置** | [mcp/ssh-server/README.md](mcp/ssh-server/README.md) |
@@ -49,6 +50,7 @@ ZLoft 将**纯本地文件夹知识库**与**独立服务器资产中心 / 加�
 1. **下载安装**：前往 [GitHub Releases](https://github.com/lcdzzz/ZLoft/releases/latest) 下载对应平台安装包与 `SHA256SUMS.txt`（Windows x64 选 `-windows-x64-setup.exe`，macOS 选 `-macos-arm64.dmg` 或 `-macos-x64.dmg`）。需要一键校验脚本或遇到 SmartScreen / 未公证提示，请查看 [下载与接入指引](docs/ai-assistant-guide.md)。
 2. **接入 AI 助手**：启动 ZLoft（无需先选笔记库），在欢迎页或「服务器工作台」点击 **「接入 AI 助手」**，按向导完成 Node.js 22.15+ 检测、MCP 握手测试，并一键写入对应客户端的 MCP 配置、通用技能与 **强安检 Hook（推荐）**。
 3. **重启客户端并验证**：彻底退出并重开 AI 桌面端（Codex 需在 `/hooks` 信任 `zloft-ssh-guard`），新开会话测试只读 `host_list` 即可。
+4. **干净卸载**：Windows 安装包内置 `uninstall.exe`（支持「设置 → 应用 → 卸载 ZLoft」或应用内命令面板「卸载 ZLoft…」），macOS 提供 `.dmg` 内 `Uninstall ZLoft.command` 及菜单栏「`ZLoft → 卸载 ZLoft…`」。卸载时自动安全移除各 AI 客户端的 `zloft-ssh` MCP、`zloft-ssh-guard` Hook 与通用技能（避免残留失效配置或阻塞 Codex），可选清理 `~/.zloft` 服务器中心，且**绝不删除你的本地笔记库**。详见 [下载接入与干净卸载指引](docs/ai-assistant-guide.md#三干净卸载-zloft含-ai-助手执行指引)。
 
 ---
 
@@ -60,9 +62,9 @@ zloft/
 ├── src-tauri/                    # Tauri 2 + Rust 后端（文件系统、加密密码簿、主机测试、配置安全合并）
 ├── mcp/
 │   ├── ssh-server/               # zloft-ssh 本地 stdio MCP Server（6 个无状态 SSH/SFTP 工具）
-│   └── zloft-ssh-guard/          # 强安检 PreToolUse Hook
-│       ├── guard.mjs / install.mjs     # Codex 版（Node.js 22.15+，macOS & Windows）
-│       └── antigravity/                # Antigravity 版（Python 3，macOS / Linux / Windows）
+│   └── zloft-ssh-guard/          # 强安检 PreToolUse Hook（共享 Node.js 22.15+ 安全核心）
+│       ├── guard.mjs / install.mjs     # Codex 入口与安装器（macOS & Windows）
+│       └── antigravity.mjs / antigravity/ # Antigravity 隔离守护入口与安装器（无需 Python）
 ├── agent-assets/skills/zloft-ssh/ # 随包分发的通用工作流技能 SKILL.md
 ├── docs/                         # AI 助手接入指引、SSH 安全安检 Hook 指南等文档
 └── scripts/                      # 打包资源同步、隔离验包与自动化测试

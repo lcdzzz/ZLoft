@@ -308,6 +308,70 @@ export const agentSetupApi = {
   saveBundledSkillZip: () => invoke<string | null>('save_bundled_skill_zip'),
 }
 
+export interface UninstallOptions {
+  removeAiIntegrations: boolean
+  removeAppData: boolean
+  purgeServerHub: boolean
+  removeBackups: boolean
+  removeAppBundle: boolean
+  fromNsis?: boolean
+}
+
+export interface UninstallItem {
+  id: string
+  category: string
+  label: string
+  path: string
+  action: string
+  detail: string
+  willRemove: boolean
+  containsUserData: boolean
+}
+
+export interface UninstallPlan {
+  platform: string
+  appVersion: string
+  installLocation?: string | null
+  nsisUninstallerPath?: string | null
+  serverHubPath: string
+  serverHubExists: boolean
+  serverHubHasUserData: boolean
+  serverCount: number
+  hasPasswordBook: boolean
+  preservedKnowledgeBases: string[]
+  items: UninstallItem[]
+  warnings: string[]
+}
+
+export interface UninstallStepResult {
+  id: string
+  category: string
+  label: string
+  path: string
+  status: string
+  message: string
+}
+
+export interface UninstallReport {
+  ok: boolean
+  dryRun: boolean
+  launchedExternalUninstaller: boolean
+  scheduledAppRemoval: boolean
+  removed: UninstallStepResult[]
+  preserved: UninstallStepResult[]
+  errors: UninstallStepResult[]
+  preservedKnowledgeBases: string[]
+  restartClients: string[]
+  nextSteps: string[]
+}
+
+export const uninstallApi = {
+  inspect: (options?: UninstallOptions | null) =>
+    invoke<UninstallPlan>('inspect_uninstall_plan', { options: options ?? null }),
+  execute: (options: UninstallOptions) =>
+    invoke<UninstallReport>('execute_uninstall', { options }),
+}
+
 export const kbApi = {
   list: () => invoke<KnowledgeBaseInfo[]>('list_knowledge_bases'),
   save: (input: KnowledgeBaseInput) => invoke<KnowledgeBaseInfo>('save_knowledge_base', { input }),

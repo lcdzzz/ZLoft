@@ -16,6 +16,19 @@
   "bundle": {
     "targets": [
       "nsis"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "installerHooks": "./windows/hooks.nsh",
+        "customLanguageFiles": {
+          "SimpChinese": "./windows/locales/SimpChinese.nsh",
+          "English": "./windows/locales/English.nsh"
+        }
+      }
+    }
   }
 }

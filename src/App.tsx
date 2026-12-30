@@ -1,6 +1,7 @@
 import { shortcut, fileManager, isMac, isWindows } from './platform'
 import { preference } from './preferences'
 import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Bot, ChevronDown, ChevronRight, CircleCheck, CircleHelp, Clock, Columns2, Copy, Crosshair, Database,
@@ -28,6 +29,7 @@ import CommandPalette, { type PaletteCommand } from './CommandPalette'
 import ShortcutsDialog from './ShortcutsDialog'
 import ServerHubPanel, { type ServerHubTab } from './ServerHubPanel'
 import AgentSetupDialog from './AgentSetupDialog'
+import UninstallDialog from './UninstallDialog'
 import KnowledgeBasePanel from './KnowledgeBasePanel'
 import {
   envTone,
@@ -202,6 +204,24 @@ export default function App() {
     setServerHubTab(tab)
   }
   const [agentSetupOpen, setAgentSetupOpen] = useState(false)
+  const [uninstallOpen, setUninstallOpen] = useState(false)
+  useEffect(() => {
+    if (!desktop) return
+    let active = true
+    let unlisten: (() => void) | null = null
+    void listen('open-uninstall-dialog', () => {
+      if (!active) return
+      setFocusMode(false)
+      setUninstallOpen(true)
+    }).then(fn => {
+      if (active) unlisten = fn
+      else fn()
+    })
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [])
   const [kbPanelOpen, setKbPanelOpen] = useState(false)
   const [kbPanelAction, setKbPanelAction] = useState<'new' | null>(null)
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseInfo[]>([])
@@ -1589,6 +1609,7 @@ export default function App() {
     { id: 'server-hub', label: '打开服务器工作台', detail: `独立管理全局服务器清单（${isWindows ? '%USERPROFILE%\\.zloft\\servers' : '~/.zloft/servers'}）与连接测试`, icon: <Server size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('servers') } },
     { id: 'password-book', label: '打开本地密码簿', detail: `独立管理本机服务器账号密码（${isWindows ? '%USERPROFILE%\\.zloft\\password-book.local.json' : '~/.zloft/password-book.local.json'}）`, icon: <KeyRound size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setKbPanelOpen(false); selectServerHubTab('passwords') } },
     { id: 'agent-setup', label: '接入 AI 助手（Codex / Antigravity / WorkBuddy）', detail: '自检 Node.js 与内置 SSH MCP，一键安全写入桌面端配置与通用技能', icon: <Bot size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setAgentSetupOpen(true) } },
+    { id: 'uninstall-zloft', label: '卸载 ZLoft…', detail: '预览并干净清理应用本体、缓存与 AI 客户端 MCP / 安检 Hook（不删笔记库）', icon: <Trash2 size={15} />, disabled: !desktop, run: () => { setFocusMode(false); setUninstallOpen(true) } },
     { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, disabled: !root, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
     { id: 'github', label: '打开 ZLoft GitHub 仓库', detail: ZLOFT_GITHUB_URL, icon: <CircleHelp size={15} />, run: openGitHubRepo },
@@ -2722,6 +2743,14 @@ export default function App() {
       {agentSetupOpen && (
         <AgentSetupDialog
           onClose={() => setAgentSetupOpen(false)}
+          onToast={showToast}
+          onOpenUninstall={() => setUninstallOpen(true)}
+        />
+      )}
+
+      {uninstallOpen && (
+        <UninstallDialog
+          onClose={() => setUninstallOpen(false)}
           onToast={showToast}
         />
       )}

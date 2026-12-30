@@ -1625,13 +1625,45 @@ pub fn find_bundled_skill_paths(resources: &Path) -> (Option<PathBuf>, Option<Pa
     (md.is_file().then_some(md), zip.is_file().then_some(zip))
 }
 
+pub const CODEX_HOOK_REQUIRED_FILES: [&str; 7] = [
+    "guard.mjs",
+    "ssh-policy.mjs",
+    "confirm.mjs",
+    "details.mjs",
+    "local.mjs",
+    "readonly.mjs",
+    "trust.mjs",
+];
+
+pub const AGY_HOOK_REQUIRED_FILES: [&str; 7] = [
+    "antigravity.mjs",
+    "antigravity-core.mjs",
+    "antigravity-context.mjs",
+    "ssh-policy.mjs",
+    "details.mjs",
+    "local.mjs",
+    "readonly.mjs",
+];
+
+pub fn missing_hook_files(guard_entry: &Path, required: &[&str]) -> Vec<String> {
+    let Some(dir) = guard_entry.parent() else {
+        return required.iter().map(|s| (*s).to_owned()).collect();
+    };
+    required
+        .iter()
+        .filter(|name| !dir.join(name).is_file())
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
 pub fn find_bundled_hook_paths(resources: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    let base = resources
+    let dir = resources
         .join("resources")
         .join("mcp-ssh-server")
-        .join("hooks");
-    let codex_guard = base.join("zloft-ssh-guard").join("guard.mjs");
-    let agy_guard = base.join("antigravity").join("zloft_ssh_guard.py");
+        .join("hooks")
+        .join("zloft-ssh-guard");
+    let codex_guard = dir.join("guard.mjs");
+    let agy_guard = dir.join("antigravity.mjs");
     (
         codex_guard.is_file().then_some(codex_guard),
         agy_guard.is_file().then_some(agy_guard),
