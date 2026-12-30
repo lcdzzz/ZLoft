@@ -862,6 +862,36 @@ test('Two-stage SPACE hub parity with hub.ts, multi-workspace hub ambiguity warn
     assert.equal(logLines.length, 10)
     const recordedHosts = logLines.map(l => JSON.parse(l).host).sort()
     assert.deepEqual(recordedHosts, Array.from({ length: 10 }, (_, i) => `host-${i}`).sort())
+
+    // 6. Delayed async stdin pipe delivery must not fail with EAGAIN on non-blocking macOS pipes
+    const delayedRes = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [guardScript], {
+        env: {
+          ...process.env,
+          HOME: emptyHome,
+          USERPROFILE: emptyHome,
+          GEMINI_CONFIG_DIR: cfgDir,
+          ZLOFT_GUARD_LOG_DIR: concLogDir,
+          ZLOFT_GUARD_NO_NOTIFY: '1',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let out = ''
+      child.stdout.on('data', d => { out += d.toString('utf8') })
+      child.on('error', reject)
+      child.on('close', code => resolve({ code, out }))
+      setTimeout(() => {
+        child.stdin.end(JSON.stringify({
+          hookEventName: 'PreToolUse',
+          toolCall: {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'zloft-ssh', ToolName: 'host_list', Arguments: {} },
+          },
+        }))
+      }, 40)
+    })
+    assert.equal(delayedRes.code, 0)
+    assert.equal(JSON.parse(delayedRes.out.trim()).decision, 'allow')
   } finally {
     fs.rmSync(box, { recursive: true, force: true })
   }

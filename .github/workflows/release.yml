@@ -98,7 +98,7 @@ jobs:
         shell: pwsh
         run: |
           $guide = Get-Content -Raw -LiteralPath 'docs/ai-assistant-guide.md'
-          $matches = [regex]::Matches($guide, '(?s)```powershell\r?\n(.*?)\r?\n```')
+          $matches = [regex]::Matches($guide, '(?ms)^[ \t]*```powershell\r?\n(.*?)\r?\n[ \t]*```[ \t]*\r?$')
           if ($matches.Count -lt 1) { throw 'No powershell block found in docs/ai-assistant-guide.md' }
           $idx = 0
           foreach ($match in $matches) {

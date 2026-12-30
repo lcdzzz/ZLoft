@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import tty from 'node:tty'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -225,6 +226,18 @@ export function runSupervisorCli({
   }
 }
 
+async function readStdinAll(maxBytes = 2 * 1024 * 1024) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > maxBytes) throw Error('stdin payload exceeds limit')
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks, total)
+}
+
 if (
   process.argv[1] &&
   fs.existsSync(process.argv[1]) &&
@@ -232,9 +245,9 @@ if (
 ) {
   const cliArgv = process.argv.slice(2)
   let stdinBuf = Buffer.alloc(0)
-  if (!cliArgv.includes('--self-test') && !process.stdin.isTTY) {
+  if (!cliArgv.includes('--self-test') && !tty.isatty(0)) {
     try {
-      stdinBuf = fs.readFileSync(0)
+      stdinBuf = await readStdinAll()
     } catch {
       stdinBuf = Buffer.alloc(0)
     }

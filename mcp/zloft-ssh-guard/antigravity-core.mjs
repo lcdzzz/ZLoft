@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import tty from 'node:tty'
 import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { serverInfo } from './details.mjs'
@@ -596,6 +597,18 @@ function writeAllSync(fd, buf) {
   }
 }
 
+async function readStdinAll(maxBytes = 2 * 1024 * 1024) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > maxBytes) throw Error('stdin payload exceeds limit')
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks, total)
+}
+
 if (
   process.argv[1] &&
   fs.existsSync(process.argv[1]) &&
@@ -603,9 +616,9 @@ if (
 ) {
   const cliArgv = process.argv.slice(2)
   let rawInput = Buffer.alloc(0)
-  if (!cliArgv.includes('--self-test') && !process.stdin.isTTY) {
+  if (!cliArgv.includes('--self-test') && !tty.isatty(0)) {
     try {
-      rawInput = fs.readFileSync(0)
+      rawInput = await readStdinAll()
     } catch {
       rawInput = Buffer.alloc(0)
     }
